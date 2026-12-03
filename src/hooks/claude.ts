@@ -5,6 +5,7 @@ import path from "node:path";
 import { loadConfig } from "../config.ts";
 import { loadFeatures } from "../features.ts";
 import { GATE_PATH } from "../gate/script.ts";
+import { unstagedFiles } from "../git.ts";
 import { matchesAny } from "../glob.ts";
 import { computeImpact } from "../impact/impact.ts";
 import { buildMap, isIgnored } from "../map/build.ts";
@@ -153,6 +154,12 @@ async function checkProject(project: string, call: CommitCall, env: NodeJS.Proce
   const scoped = staged.filter((f) => !isIgnored(f, config) && !matchesAny(f, config.deepIgnore ?? []));
   // Resolve proof requirements before running the gate, which could outlast the hook's timeout.
   if (features !== null && scoped.length > 0) {
+    // The map reads the working tree. An unstaged edit (a removed import) could shrink scope below what the staged
+    // tree needs; untracked files can only widen it, so only tracked ones matter.
+    const unstaged = unstagedFiles(project, env).filter((f) => !isIgnored(f, config));
+    if (unstaged.length > 0) {
+      return { block: true, reason: `Plumb: ${unstaged.join(", ")} have unstaged changes, so the map can't see the exact content being committed. Stage or stash them, then commit again.` };
+    }
     const { map } = await buildMap({ root: project, config, cache: "read-write" });
     const impact = computeImpact(map, scoped, features);
     if (config.verify?.uncovered?.commit === "block" && impact.uncoveredEntryPoints.length > 0) {

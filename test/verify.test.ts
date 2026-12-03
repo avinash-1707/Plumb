@@ -454,6 +454,28 @@ describe("--stamp", () => {
     expect(existsSync(path.join(root, stamp))).toBe(false);
   });
 
+  it("refuses to stamp while tracked files have unstaged edits the map would read instead of the staged content", async () => {
+    const orders = 'const express = require("express");\nconst app = express();\n';
+    const root = makeProject({
+      "package.json": '{"dependencies":{"express":"5.0.0"}}',
+      "src/orders.js": orders,
+      ".plumb/profile.json": JSON.stringify(profileWith()),
+      ".plumb/features.json": JSON.stringify(FEATURES),
+    });
+    writeFileSync(path.join(root, "src/orders.js"), `${orders}// staged\n`);
+    execFileSync("git", ["add", "src/orders.js"], { cwd: root });
+    const tree = writeTree(root);
+    const runId = runWithReport(root, { tree, features: [verified] });
+    writeFileSync(path.join(root, "src/orders.js"), orders);
+    writeFileSync(path.join(root, ".plumb/config.json"), '{"schemaVersion":1}');
+    const refused = await run(["verify", "--stamp", runId, "--cwd", root, "--json"]);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ issues: ["src/orders.js have unstaged changes, so the map can't see the exact content being stamped; stage or stash them, then stamp again"] });
+    execFileSync("git", ["checkout", "--", "src/orders.js"], { cwd: root });
+    const pass = await run(["verify", "--stamp", runId, "--cwd", root, "--json"]);
+    expect(pass.code, pass.stdout).toBe(0);
+  });
+
   it("trusts the tree recorded at launch, not the one the report claims", () => {
     const root = makeProject({ "src/orders.js": "x" });
     const tree = writeTree(root);

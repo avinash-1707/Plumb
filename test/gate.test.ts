@@ -353,6 +353,28 @@ describe("Claude Code pre-commit hook", () => {
     expect(runs(root)).toEqual(["lint"]);
   });
 
+  it("blocks while tracked files have unstaged edits the map would read instead of the staged content", async () => {
+    const root = projectWithGate({ lint: cmd(COUNT("lint")) }, {
+      "apps/shop/package.json": '{"name":"shop","type":"module"}',
+      "apps/shop/orders.js": 'import { price } from "../../packages/shared/price.js";\nexport const total = price;',
+      "packages/shared/package.json": '{"name":"shared","type":"module"}',
+      "packages/shared/price.js": "export const price = 1;",
+      ".plumb/features.json": JSON.stringify({ features: [{ id: "orders", file: "features/orders.md", paths: ["apps/shop/orders.js"], components: ["component:shop"], entryPoints: [], tier: "deep" }] }),
+    });
+    writeFileSync(path.join(root, "packages/shared/price.js"), "export const price = 2;");
+    git(root, "add", "packages/shared/price.js");
+    // Unstaged, this drops the import that puts the staged change in the orders feature's scope.
+    writeFileSync(path.join(root, "apps/shop/orders.js"), "export const total = 1;");
+    writeFileSync(path.join(root, "untracked.js"), "export const x = 1;");
+    const unstaged = { block: true, reason: "Plumb: apps/shop/orders.js have unstaged changes, so the map can't see the exact content being committed. Stage or stash them, then commit again." };
+    expect(await claudePreCommit(payload(root, "git commit -m x"))).toEqual(unstaged);
+    // A pathspec commit stages only its paths, so the edit is still unstaged against the index it builds.
+    expect(await claudePreCommit(payload(root, "git commit -m x packages/shared/price.js"))).toEqual(unstaged);
+    // -a stages it, so the map sees what is committed.
+    expect((await claudePreCommit(payload(root, "git commit -am x"))).reason).toContain("Run /plumb-verify orders ");
+    expect(runs(root)).toEqual([]);
+  });
+
   it.each(["block", "warn", undefined] as const)("handles uncovered entry points with commit mode %s", async (mode) => {
     const root = projectWithGate({ lint: cmd(COUNT("lint")) }, {
       "package.json": '{"name":"shop","dependencies":{"next":"*"}}',

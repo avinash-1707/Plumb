@@ -4,7 +4,7 @@ import { type Config, loadConfig } from "../config.ts";
 import { CouldNotCompleteError, UsageError } from "../errors.ts";
 import { ExitCode } from "../exit-codes.ts";
 import { type FeatureIndex, FEATURES_PATH, loadFeatures } from "../features.ts";
-import { listFiles, writeTree } from "../git.ts";
+import { listFiles, unstagedFiles, writeTree } from "../git.ts";
 import { matchesAny } from "../glob.ts";
 import { branchChanges, stagedChanges } from "../impact/changes.ts";
 import { computeImpact, type Impact } from "../impact/impact.ts";
@@ -226,10 +226,13 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
   const features = loadFeatures(root);
   if (features === null) throw new CouldNotCompleteError(`${FEATURES_PATH} doesn't exist yet; /plumb-init generates it`);
   const config = loadConfig(root);
+  // Same rule as the commit hook: scope comes from a map of the working tree, which must match the staged tree.
+  const unstaged = unstagedFiles(root).filter((f) => !isIgnored(f, config));
   const impact = await verifyImpact(root, stagedChanges(root), true, config, features);
   const touchedDeep = (impact.features ?? []).filter((f) => f.tier === "deep").map((f) => f.id);
   const check = checkStamp(root, runId, writeTree(root), features, touchedDeep);
   const issues = [...new Set([
+    ...(unstaged.length === 0 ? [] : [`${unstaged.join(", ")} have unstaged changes, so the map can't see the exact content being stamped; stage or stash them, then stamp again`]),
     ...check.issues,
     ...checkProof(root, runId, touchedDeep, config),
     ...(config.verify?.uncovered?.commit === "block" ? impact.uncoveredEntryPoints.map(uncoveredIssue) : []),
