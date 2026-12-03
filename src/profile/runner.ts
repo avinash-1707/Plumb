@@ -190,9 +190,14 @@ export async function probeNow(probe: ReadinessProbe): Promise<boolean> {
   return false;
 }
 
-/** Waits until the probe passes, the process exits, or the timeout runs out. */
-export async function waitReady(probe: ReadinessProbe, proc: StartedProcess | null, timeoutSec: number): Promise<{ ok: boolean; reason?: string }> {
+const INTERRUPTED = { ok: false, reason: "launch interrupted" } as const;
+
+/** Waits until the probe passes, the process exits, the timeout runs out, or the signal aborts (Ctrl-C). */
+export async function waitReady(probe: ReadinessProbe, proc: StartedProcess | null, timeoutSec: number, signal?: AbortSignal): Promise<{ ok: boolean; reason?: string }> {
   const deadline = Date.now() + timeoutSec * 1000;
+  // A function, so TypeScript doesn't narrow it across the awaits that can see it change.
+  const aborted = (): boolean => signal?.aborted === true;
+  if (aborted()) return INTERRUPTED;
   if (probe.kind === "log") {
     if (proc === null) return { ok: false, reason: "a log readiness probe needs a process Plumb started" };
     const pattern = new RegExp(probe.pattern);
@@ -203,24 +208,37 @@ export async function waitReady(probe: ReadinessProbe, proc: StartedProcess | nu
       });
       const timer = setTimeout(() => { finish({ ok: false, reason: `log never matched /${probe.pattern}/ within ${String(timeoutSec)}s` }); }, Math.max(0, deadline - Date.now()));
       void proc.exited.then((exit) => { finish({ ok: false, reason: `exited with code ${String(exit.code)} before it was ready` }); });
+      const onAbort = (): void => { finish(INTERRUPTED); };
+      signal?.addEventListener("abort", onAbort, { once: true });
       let done = false;
       function finish(result: { ok: boolean; reason?: string }): void {
         if (done) return;
         done = true;
         off();
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         resolve(result);
       }
     });
   }
   for (;;) {
+    if (aborted()) return INTERRUPTED;
     if (proc?.exit != null) return { ok: false, reason: `exited with code ${String(proc.exit.code)} before it was ready` };
     if (await probeNow(probe)) return { ok: true };
+    if (aborted()) return INTERRUPTED;
     if (Date.now() >= deadline) {
       const what = probe.kind === "http" ? `${probe.url} never returned ${String(probe.expectStatus)}` : `port ${String(probe.port)} never opened`;
       return { ok: false, reason: `${what} within ${String(timeoutSec)}s` };
     }
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, 300);
+      signal?.addEventListener("abort", done, { once: true });
+      function done(): void {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      }
+    });
   }
 }
 
@@ -322,7 +340,7 @@ export async function waitReadyDetached(probe: ReadinessProbe, pgid: number, log
   const deadline = Date.now() + timeoutSec * 1000;
   const pattern = probe.kind === "log" ? new RegExp(probe.pattern) : null;
   for (;;) {
-    if (signal?.aborted === true) return { ok: false, reason: "launch interrupted" };
+    if (signal?.aborted === true) return INTERRUPTED;
     const ready = pattern === null ? await probeNow(probe) : logTail(logFile, Number.MAX_SAFE_INTEGER).some((l) => pattern.test(l));
     if (ready) return { ok: true };
     if (!groupAlive(pgid)) return { ok: false, reason: "exited before it was ready" };

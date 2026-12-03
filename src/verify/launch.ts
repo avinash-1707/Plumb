@@ -273,15 +273,16 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
     if (aborted()) stopPending(proc);
   };
   // Wake a detached step on Ctrl-C but leave teardown to the launch flow, so it cannot remove the checkout while a
-  // target or service is still being registered.
+  // target or service is still being registered. Registered with `on`, not `once`, until launch returns: a second
+  // Ctrl-C during teardown must be absorbed, not kill the process with services half stopped.
   const onSignal = (signal: NodeJS.Signals): void => {
     if (aborted()) return;
     signalExit = signal === "SIGINT" ? 130 : 143;
     interrupt.abort();
     for (const proc of inflight) stopPending(proc);
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
     const appRoot = launchRoot(root, state);
     if (state.worktree !== undefined) {
@@ -312,6 +313,7 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
           state.services.push(s);
           saveState(root, state);
         },
+        signal: interrupt.signal,
       });
       if (result.log !== undefined) {
         state.serviceLogs?.push(result.log);
