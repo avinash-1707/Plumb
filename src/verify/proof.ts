@@ -122,6 +122,7 @@ export function evaluateDifferential(root: string, headRunId: string, baseRunId:
   const head = proofState(root, headRunId, issues);
   const base = proofState(root, baseRunId, issues);
   if (head === null || base === null) return { issues, differs };
+  if (base.launched !== true) issues.push(`base run ${baseRunId} never finished launching`);
   if (base.cleanedUpAt == null) issues.push(`base run ${baseRunId} is still running; clean it up first`);
   if (base.ref === undefined || base.commit === undefined) issues.push(`base run ${baseRunId} must be launched with --ref`);
   if (head.expect?.sha256 === undefined || head.expect.sha256 !== base.expect?.sha256) issues.push(`head and base runs must lock the same expectations (expect.sha256)`);
@@ -133,10 +134,14 @@ export function evaluateDifferential(root: string, headRunId: string, baseRunId:
   const introduced = new Set(expect.features.flatMap((f) => f.subFeatures.filter((s) => s.introduced === true).map((s) => `${f.id}/${s.id}`)));
   for (const [i, s] of baseChecks.entries()) {
     const key = `${s.feature}/${s.subFeature}`;
-    const passes = s.checks.every((c) => c.ok);
+    // A missing artifact means the base was never driven there, not that the base lacks the behavior.
+    const demonstrated = s.checks.some((c) => !c.ok && c.evidence);
+    const missing = s.checks.filter((c) => !c.evidence).map((c) => c.artifact);
     if (introduced.has(key)) {
-      if (passes) issues.push(`checks for ${key} already pass before the change; they don't prove it`);
-    } else if (!passes && headChecks[i]?.checks.every((c) => c.ok) === true) differs.push(key);
+      if (demonstrated) continue;
+      if (missing.length > 0) issues.push(`base run has no evidence for ${key} (${[...new Set(missing)].join(", ")}); drive it on the base before comparing`);
+      else issues.push(`checks for ${key} already pass before the change; they don't prove it`);
+    } else if (demonstrated && headChecks[i]?.checks.every((c) => c.ok) === true) differs.push(key);
   }
   return { issues, differs };
 }

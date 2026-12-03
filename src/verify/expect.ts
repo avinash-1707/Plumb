@@ -72,6 +72,8 @@ function jsonAt(value: unknown, dotPath: string): unknown {
 
 export interface CheckResult {
   ok: boolean;
+  /** False when the artifact is missing or unreadable: the check failed for lack of evidence, not on the evidence. */
+  evidence: boolean;
   expected: string;
   actual: string;
 }
@@ -87,9 +89,9 @@ export function evaluateCheck(runDirAbs: string, feature: string, check: Check):
     : "matches" in check ? `matches /${check.matches}/`
     : "exists" in check ? "exists" : "is absent";
   const expected = `${check.artifact}${check.kind === "json" && check.path !== "" ? `:${check.path}` : ""} ${assertion}`;
-  const result = (ok: boolean, actual: string): CheckResult => ({ ok, expected, actual: actual.length > 200 ? `${actual.slice(0, 199)}…` : actual });
+  const result = (ok: boolean, actual: string, evidence = true): CheckResult => ({ ok, evidence, expected, actual: actual.length > 200 ? `${actual.slice(0, 199)}…` : actual });
   const rel = artifactPath(check.artifact, feature);
-  if (rel === null) return result(false, `artifact must be under ${feature}/`);
+  if (rel === null) return result(false, `artifact must be under ${feature}/`, false);
   let actual: unknown;
   try {
     const text = readEvidenceFile(runDirAbs, rel, feature);
@@ -100,7 +102,7 @@ export function evaluateCheck(runDirAbs: string, feature: string, check: Check):
     }
     actual = jsonAt(JSON.parse(text) as unknown, check.path);
   } catch (err) {
-    return result(false, err instanceof Error ? err.message : String(err));
+    return result(false, err instanceof Error ? err.message : String(err), false);
   }
   const ok = "equals" in check ? isDeepStrictEqual(actual, check.equals)
     : "contains" in check ? (typeof actual === "string" && typeof check.contains === "string" && actual.includes(check.contains))
@@ -109,7 +111,7 @@ export function evaluateCheck(runDirAbs: string, feature: string, check: Check):
   return result(ok, displayed(actual));
 }
 
-export function evaluateChecks(runDirAbs: string, expect: Expect, featureIds: readonly string[]): Array<{ feature: string; subFeature: string; checks: CheckResult[] }> {
+export function evaluateChecks(runDirAbs: string, expect: Expect, featureIds: readonly string[]): Array<{ feature: string; subFeature: string; checks: Array<CheckResult & { artifact: string }> }> {
   return expect.features.filter((f) => featureIds.includes(f.id)).flatMap((f) =>
-    f.subFeatures.map((s) => ({ feature: f.id, subFeature: s.id, checks: s.checks.map((c) => evaluateCheck(runDirAbs, f.id, c)) })));
+    f.subFeatures.map((s) => ({ feature: f.id, subFeature: s.id, checks: s.checks.map((c) => ({ ...evaluateCheck(runDirAbs, f.id, c), artifact: c.artifact })) })));
 }

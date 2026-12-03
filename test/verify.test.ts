@@ -141,7 +141,7 @@ require("node:http").createServer((_req, res) => res.end(
     const state = loadState(root, launched.runId);
     const worktree = path.join(root, ".plumb/cache/worktrees", launched.runId);
     try {
-      expect(state).toMatchObject({ ref: "HEAD~1", commit: baseCommit, tree: baseTree, worktree: path.relative(root, worktree), expect: { sha256: createHash("sha256").update(draft).digest("hex") } });
+      expect(state).toMatchObject({ launched: true, ref: "HEAD~1", commit: baseCommit, tree: baseTree, worktree: path.relative(root, worktree), expect: { sha256: createHash("sha256").update(draft).digest("hex") } });
       expect(state.expect?.lockedAt).toBe(state.startedAt);
       expect(existsSync(path.join(worktree, ".git"))).toBe(true);
       expect(await (await fetch(launched.targets[0]?.url ?? "")).text()).toBe("base:installed:copied:false");
@@ -175,6 +175,7 @@ require("node:http").createServer((_req, res) => res.end(
     expect(result.steps).toMatchObject([{ step: "install", status: "failed" }]);
     const state = loadState(root, result.runId);
     expect(state.cleanedUpAt).not.toBeNull();
+    expect(state.launched).toBe(false);
     expect(state.expect).toBeNull();
     expect(existsSync(path.join(root, ".plumb/cache/worktrees", result.runId))).toBe(false);
     expect(readFileSync(path.join(root, result.evidenceDir, "logs/install.log"), "utf8")).toContain("setup failed");

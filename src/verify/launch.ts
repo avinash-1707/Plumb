@@ -23,6 +23,8 @@ export interface RunState {
   ref?: string;
   commit?: string;
   worktree?: string;
+  /** True only once every target became ready and launch returned ok; a run that never got there proves nothing. */
+  launched?: boolean;
   /** Extra env from `--launch --env`, needed again for stop commands. Gitignored like the rest of the evidence. */
   envOverrides: Record<string, string>;
   /** `leaderStart`: the group leader's start time, so a reused id is never signalled days later (see sameGroup). */
@@ -239,7 +241,7 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
   const startedAt = new Date().toISOString();
   if (locked !== null) writeFileSync(path.join(root, evidenceDir, "expect.json"), locked.bytes);
   const state: RunState = {
-    schemaVersion: 1, runId: id, startedAt, tree, envOverrides, targets: [], services: [], serviceLogs: [], cleanedUpAt: null, teardown: [],
+    schemaVersion: 1, runId: id, startedAt, tree, envOverrides, targets: [], services: [], serviceLogs: [], cleanedUpAt: null, teardown: [], launched: false,
     expect: locked === null ? null : { sha256: locked.sha256, lockedAt: startedAt },
     ...(commit === undefined ? {} : { ref: options.ref ?? commit, commit, worktree: worktreePath(id) }),
   };
@@ -351,6 +353,8 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
     if (aborted()) return await fail();
     const targets = state.targets.map((t) => ({ name: t.name, port: t.port, url: t.ready.kind === "http" ? new URL(t.ready.url).origin : null }));
     writeFileSync(path.join(root, evidenceDir, "urls.env"), urlsEnv(targets));
+    state.launched = true;
+    saveState(root, state);
     return { ok: true, runId: id, evidenceDir, tree, steps, targets, teardown: [] };
   } catch (err) {
     // Anything unexpected (a missing cwd, an invalid log pattern) still tears down what already started.

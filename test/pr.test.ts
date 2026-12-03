@@ -77,7 +77,7 @@ function fixture(uncovered?: "block" | "warn") {
   put(runId, "logs/api.log", "ValidationError: malformed order\n");
 
   function writeBase(status: number, baseCommit = mergeBase): void {
-    put(baseRunId, "run.json", JSON.stringify({ schemaVersion: 1, runId: baseRunId, ref: baseCommit, commit: baseCommit, cleanedUpAt: at, expect: lock }));
+    put(baseRunId, "run.json", JSON.stringify({ schemaVersion: 1, runId: baseRunId, ref: baseCommit, commit: baseCommit, cleanedUpAt: at, expect: lock, launched: true }));
     put(baseRunId, "expect.json", locked);
     put(baseRunId, "orders/place.json", JSON.stringify({ status }));
     put(baseRunId, "orders/reject.json", '{"status":404}');

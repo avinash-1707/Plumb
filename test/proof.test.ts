@@ -211,7 +211,7 @@ describe("PR differential", () => {
   it("blocks introduced results already passing on base and lists other behavior that only passes on head", () => {
     const e = evidence();
     const base = "run-base";
-    const state = { ...e.state, runId: base, ref: "HEAD~1", commit: tree };
+    const state = { ...e.state, runId: base, ref: "HEAD~1", commit: tree, launched: true };
     const save = (): void => { e.put(base, "run.json", JSON.stringify(state)); };
     const diff = () => evaluateDifferential(e.root, runId, base, featureIds);
     save();
@@ -230,5 +230,20 @@ describe("PR differential", () => {
       "base run run-base must be launched with --ref",
       "head and base runs must lock the same expectations (expect.sha256)",
     ]);
+  });
+
+  it("blocks a base run that never finished launching or has no evidence for an introduced sub-feature", () => {
+    const e = evidence();
+    const base = "run-base";
+    const state = { ...e.state, runId: base, ref: "HEAD~1", commit: tree };
+    e.put(base, "run.json", JSON.stringify(state));
+    e.put(base, "orders/place.json", '{"response":{"status":404}}');
+    e.put(base, "orders/reject.txt", "400 invalid item");
+    const diff = () => evaluateDifferential(e.root, runId, base, featureIds);
+    expect(diff()).toEqual({ issues: ["base run run-base never finished launching"], differs: [] });
+    e.put(base, "run.json", JSON.stringify({ ...state, launched: true }));
+    expect(diff()).toEqual({ issues: [], differs: [] });
+    rmSync(path.join(e.root, ".plumb/evidence", base, "orders"), { recursive: true });
+    expect(diff()).toEqual({ issues: ["base run has no evidence for orders/place (orders/place.json); drive it on the base before comparing"], differs: [] });
   });
 });

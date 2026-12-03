@@ -13,7 +13,7 @@ import { buildMap, isIgnored } from "../map/build.ts";
 import { staleMapFiles } from "../map/freshness.ts";
 import { loadValidProfile } from "../profile/load.ts";
 import { validate } from "../schema/validate.ts";
-import { evaluateCheck, loadExpect } from "../verify/expect.ts";
+import { type Check, evaluateCheck, loadExpect } from "../verify/expect.ts";
 import { loadState } from "../verify/launch.ts";
 import { readEvidenceFile, runDir, skillDir } from "../verify/paths.ts";
 import { checkProof, evaluateDifferential } from "../verify/proof.ts";
@@ -82,6 +82,12 @@ function runState(root: string, id: string) {
   }
 }
 
+/** Matches evaluateDifferential: only a check that read the base's artifact and found it false shows a difference. */
+function baseFailed(baseDir: string, feature: string, check: Check): boolean {
+  const result = evaluateCheck(baseDir, feature, check);
+  return !result.ok && result.evidence;
+}
+
 interface RefuteReport {
   runId: string;
   verdicts: Array<{ feature: string; subFeature: string; verdict: string; reason: string }>;
@@ -117,7 +123,7 @@ function prReport(root: string, p: PrPlan, runId: string, check: StampCheck, opt
   const expect = loaded?.ok === true && loaded.sha256 === state?.expect?.sha256 ? loaded.expect : null;
   const base = options.differential === null ? null : runState(root, options.differential.id);
   const baseDir = options.differential !== null && base?.commit === p.mergeBase && base.ref !== undefined
-    && base.cleanedUpAt != null && loaded?.ok === true && base.expect?.sha256 === loaded.sha256
+    && base.launched === true && base.cleanedUpAt != null && loaded?.ok === true && base.expect?.sha256 === loaded.sha256
     ? path.join(root, runDir(options.differential.id)) : null;
   const introduced: string[] = [];
   const lines = [`# Plumb PR verification: ${p.base}...HEAD`, "", `- Merge base: \`${p.mergeBase}\``, `- Changed files: ${String(p.changedFiles)}`, `- Impacted components: ${p.impact.components.map((c) => `\`${c.id}\``).join(", ") || "none"}`, `- Map: ${p.map.upToDate ? "up to date" : "stale (commit `plumb map --update`)"}`, `- Run: \`${runId}\` (evidence in \`${runDir(runId)}/\`)`, "", "## Intent", "", expect === null ? "No matching locked expectations." : markdownText(expect.intent), "", `## Result: ${check.ok ? "verified" : "not verified"}`, ""];
@@ -134,7 +140,7 @@ function prReport(root: string, p: PrPlan, runId: string, check: StampCheck, opt
         const result = evaluateCheck(dir, f.id, c);
         const label = c.describe ?? c.kind;
         lines.push(`| ${markdownText(label)} | ${markdownText(result.expected)} | ${markdownText(result.actual)} | ${result.ok ? "yes" : "no"} |`);
-        if (s.status === "verified" && sub.introduced === true && result.ok && baseDir !== null && !evaluateCheck(baseDir, f.id, c).ok) {
+        if (s.status === "verified" && sub.introduced === true && result.ok && baseDir !== null && baseFailed(baseDir, f.id, c)) {
           introduced.push(`- ${f.id}/${s.id}: ${markdownText(c.describe ?? result.expected)} — base fail → head pass`);
         }
       }
