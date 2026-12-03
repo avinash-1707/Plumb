@@ -36,20 +36,26 @@ Launch one `plumb:feature-source-reader` agent per feature file to read, all in 
 ## 3. Reconcile
 
 - Every feature has a returned summary; relaunch any that failed, once.
-- Merge the live recipes so the live pass needs as few app states (sign-ins, seeded records) as practical.
+- Merge the live recipes so the live pass needs as few app states (sign-ins, seeded records) as practical. Flag missing `Expect:` lines for the draft. Confirm observed outcomes against intent and the existing recipe rather than accepting changed behavior merely because source now implements it.
 - Spot-check each cited drift claim by opening the cited line yourself. Drop claims that don't hold.
 - Sweep recent churn for user-facing surfaces missing from the map: run `plumb map --update`, then `plumb map show <component>` for components whose entry points changed. Call a surface missing only with a concrete source path.
 
 ## 4. Live pass
 
-Required even when the source looks clean. You own all driving. Follow the skill's Launch model: launch once, Doctor, then drive every feature at least once, saving evidence under the run directory. Doctor after any failed drive. If Doctor fails because the skill itself is wrong (a stale URL, a renamed selector), fix that in the draft (step 5) and retry once before calling it blocked. Always finish with `plumb verify --cleanup <run-id>`.
+Required even when the source looks clean. You own all driving.
+
+1. Before launch, write `.plumb/cache/expect.json` as the skill's Evidence section shows. Use intended user behavior and the recipe `Expect:` lines, not current implementation behavior. Include a normal sub-feature and a negative control (`"control": true`) per feature.
+2. Run `plumb verify --launch --expect .plumb/cache/expect.json` with the skill's app-specific flags. Doctor before driving and after any failed drive. If Doctor identifies a stale recipe, fix the draft (step 5) and retry once before calling it blocked.
+3. Drive every feature, save the conventional artifacts, and write `report.md` and `report.json` with the launch tree and all locked sub-features. Include `logErrors` only for errors actually caused by a locked control.
+4. Always run `plumb verify --cleanup <run-id>`, including after failures. On a completed drive it must report the evidence intact.
+5. Unless `verify.refute` is explicitly `false`, launch `plumb:evidence-refuter` with the Agent tool in fresh context, giving it only the run directory. Save its JSON unchanged as `refute.json`. Refuted or insufficient evidence requires a new drive after fixing its cause, never editing verdicts.
 
 ## 5. Triage and fix
 
 For each finding:
 
 - **Doc drift** (the skill or a feature file is wrong about working code): fix it.
-- **Harness gap** (working behavior the recipe can't drive): fix the recipe, then drive it live again to prove the fix, with a negative control on the same path that the fixed recipe reports as a failure. Record the control as a `verified` sub-feature whose `observed` names what was rejected; `failed` is only for wrong app behavior.
+- **Harness gap** (working behavior the recipe can't drive): fix the recipe and its `Expect:` lines, then repeat the live proof flow in a new run for the affected feature, including a locked control on the same path. Record the control as a `verified` sub-feature whose `observed` names what was rejected; `failed` is only for wrong app behavior.
 - Never weaken a check to make a feature pass: don't drop a step, loosen what the recipe looks for, or switch to an easier entry point. If the honest recipe fails, it is a product gap.
 - **Product gap** (the app is broken): report it with its evidence. Keep it out of the change.
 
@@ -57,7 +63,7 @@ To change the skill, run `plumb verify --edit`: it copies the published skill to
 
 ## 6. Ship or stop
 
+Before declaring **clean** or **changed**, run `plumb verify --sync <run-id>` for the completed proof runs (live pass and any successful re-drive, oldest first). Check which features were actually synced; if a feature is skipped and not covered by a passing re-drive, the outcome is **blocked**. Sync changes only `syncedAt` values in `.plumb/features.json`; commit those with the rest.
+
 - **changed**: re-read every file you changed, then present the change set: each fix with the drift it corrects (`path:line` in the code) and the live evidence that proves it.
 - **clean** or **blocked**: report the outcome and the coverage honestly: which features got source and live coverage, and what blocked the rest.
-
-For **clean** and **changed**, finish with `plumb verify --sync <run-id>` for each run of this refine that verified a feature (the live pass, and any re-drive after a fix), oldest first. It records the current commit for every feature the run verified, so the next refine reads only what changed since. It changes only `syncedAt` values in `.plumb/features.json`; commit that with the rest.

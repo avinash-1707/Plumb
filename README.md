@@ -5,7 +5,7 @@
 Plumb maps your codebase, proves changes work in the running app, and checks every commit before it lands.
 
 - **Map.** A deterministic graph of components, routes, imports, database tables, env vars, and shared state, committed in `.plumb/map/`. No model involved.
-- **Verify.** A skill generated for your project that boots the real app, drives it the way a user does, and keeps the evidence (screenshots, ARIA snapshots, responses).
+- **Verify.** A skill generated for your project that boots the real app, drives it the way a user does, and keeps the evidence. In v2, the CLI checks that evidence against expectations locked before launch.
 - **Gate.** A fast pre-commit check (lint, typecheck, related tests) that never calls a model. When a coding agent commits a change to a key feature, Plumb blocks the commit until that feature has been driven live and passed.
 
 Plumb runs on your machine. It uses the agent you already run (Claude Code), so there's no extra API key, account, or hosted service. The model work counts against your Claude Code usage.
@@ -87,12 +87,16 @@ Then type `/plumb-init` in the session.
 | Map | `plumb map` extracts components, entry points, and edges from configs, the TypeScript compiler, and dependency-cruiser. Every fact carries `file:line` evidence. No model |
 | Discover | Five read-only explorer agents read the map and the code: structure, runtime, tests, frontend, risk. The CLI validates their findings and every citation |
 | Profile | The session writes `.plumb/profile.json` (install, build, checks, run targets, services). `plumb profile verify` runs every command and boots every target, then tears down everything it started |
-| Verify skill | `.claude/skills/verify-<app>/`: Launch, Doctor, Drive, Evidence, Cleanup, and a feature map with one file per key feature. Plumb fills everything deterministic; the session writes the recipes; `plumb verify --validate` checks the structure |
+| Verify skill | `.claude/skills/verify-<app>/`: Launch, Doctor, Drive, Evidence, Cleanup, and one recipe per key feature. The agent writes checks from intent and the recipe before launch. Plumb locks them, evaluates saved artifacts, requires a negative control per scoped feature, and checks run logs for unexplained errors |
 | Gate | `.plumb/gate.sh` is plain POSIX sh, committed, and runs without Plumb installed. A pass is stamped by the staged tree's hash, so the same content is never checked twice. No model |
-| Agent hook | The plugin's PreToolUse hook sees `git commit`, runs the gate, and blocks while the staged change touches a deep-tier feature that has no passing live verification for that exact tree. No model |
+| Agent hook | On `git commit`, the hook uses feature paths and the repo map to determine what needs live proof for that exact staged tree. Verification plans show why features were picked and flag uncovered entry points. The hook itself never calls a model |
 | Session digest | At the start of each Claude Code session, a hook adds a short digest of the map (components, what uses what, stale features) and the commands to query it, so the agent checks impact before editing. About 1.5k tokens at most; `"sessionDigest": false` in `.plumb/config.json` turns it off. No model |
 
 Everything Plumb starts (servers, containers) runs in its own process group and is torn down by recorded id, never by process name. Evidence survives cleanup, and `plumb verify --cleanup` checks that it did.
+
+By default a separate, read-only refuter reviews the evidence after cleanup. A pass needs its confirmation as well as passing CLI checks. An opt-in differential PR run repeats the drive at the merge base: checks for newly introduced behavior must not all pass there.
+
+Uncovered entry points warn in commit plans and block PR verification by default. Set `verify.uncovered` in `.plumb/config.json` to change that policy.
 
 ## Commands
 
@@ -101,9 +105,9 @@ In Claude Code:
 | Command | Does |
 |---|---|
 | `/plumb-init` | Full setup, as above. On a set-up repo it refreshes Plumb's generated sections instead |
-| `/plumb-verify [features]` | Drive the features the staged changes touch (or the named ones), keep the evidence, and stamp the staged tree. You run this when the gate asks for it |
+| `/plumb-verify [features]` | Plan scope, lock checks, drive features and controls, then review the evidence and stamp the staged tree if proof passes |
 | `/plumb-status` | What Plumb has set up and what it last proved |
-| `/plumb-pr [base]` | Optional. Verify exactly the features a branch touches and write a PR report |
+| `/plumb-pr [base] [--differential]` | Verify the features a branch touches and write a PR report. Optionally compare against a second drive at the merge base |
 | `/plumb-refine` | Optional. Re-check the feature files whose code changed since they were last confirmed (`plumb status` lists them) against the source, drive every feature live; ends `clean`, `changed`, or `blocked` |
 
 <details>
@@ -115,12 +119,13 @@ The skills and hooks call these; you rarely need to. Every command takes `--json
 |---|---|
 | `plumb init [--refresh]` | Deterministic setup, or regenerate managed sections |
 | `plumb map [--update \| --check]`, `plumb map show <id>`, `plumb map query <expr>` | Build, update, check, and query the map |
-| `plumb impact <base> \| --staged` | Components and features a diff affects |
+| `plumb impact <base> \| --staged` | Impacted components, features with reasons, and uncovered entry points |
 | `plumb gate [--dry-run \| --regenerate]` | Run, preview, or regenerate the fast tier |
 | `plumb hooks install \| uninstall` | Chain the gate into husky, lefthook, pre-commit, `core.hooksPath`, or `.git/hooks`; uninstall restores the original byte for byte |
-| `plumb verify --plan \| --launch \| --doctor \| --cleanup \| --stamp \| --validate` | The deterministic parts of a live verification |
+| `plumb verify --plan \| --doctor \| --cleanup \| --stamp \| --validate` | Plan and check a live verification run and its proof |
+| `plumb verify --launch --expect <file> [--ref <commit-ish>]` | Lock expectations and start a run, optionally in a detached worktree |
 | `plumb verify --stale`, `plumb verify --sync <run-id>` | Which features' code changed since a live run last confirmed them; record a run's confirmation |
-| `plumb pr <base> [--run <id>]` | PR verification plan and report |
+| `plumb pr <base> [--run <id> [--base-run <id>]]` | PR plan and proof report, optionally comparing with a merge-base run |
 | `plumb status` | State of the setup |
 | `plumb doctor` | Health of Plumb itself (Node, TypeScript, dependency-cruiser, hook). Not the same as `.plumb/bin/doctor <run-id>`, which checks a running verification instance |
 
@@ -145,7 +150,9 @@ Plumb picks a strategy from what discovery finds: `web-app`, `api-backend`, `lib
 
 ## Status
 
-Review agents (architecture rules, resilience, concurrency, resource leaks), a GitHub Action, and an MCP server are planned.
+v1 ships the map, live verification, and commit gate for Node/TypeScript. The `v2` branch hardens what counts as proof: locked checks, controls, refutation, log scanning, map-based scope, and differential PR runs.
+
+Architecture review, resilience and race/leak audits, a GitHub Action, and an MCP server are still planned.
 
 ## The name
 

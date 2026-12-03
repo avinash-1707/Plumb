@@ -93,7 +93,7 @@ export function launchSection(profile: Profile): string {
     lines.push("");
   }
   lines.push(
-    "Start a run with `plumb verify --launch`. It prints the run id, the staged tree it drives, and each target's URL on this run's own port, and writes them to `.plumb/evidence/<run-id>/`. Loopback URLs in the environment that pointed at a target's default port are moved to the run's port automatically. If the launch fails it has already torn down what it started; read the step, reason, and log tail it printed.",
+    "Before launch, write `expect.json` from intent and the recipes' `Expect:` lines, not from the implementation (see Evidence). Start with `plumb verify --launch --expect <file>`, preserving the app-specific `--env` flags below. The CLI locks the checks and prints the run id, tree, and target URLs on this run's own ports. Run metadata and the locked expectations go in `.plumb/evidence/<run-id>/`. Loopback URLs pointing at a target's default port are moved to the run's port automatically. If launch fails, read the step, reason, and log tail; Plumb tears down what it started.",
     "",
     "Never drive the app on its default ports or an instance this run didn't start: the user's own dev server may be there.",
   );
@@ -112,7 +112,7 @@ function browserLine(profile: Profile): string {
     return "this repo already has Playwright (`@playwright/test`). Write each drive as a Node script in the feature's evidence folder that loads Playwright with `createRequire` from the package that depends on it, launches Chromium headless, and saves `page.locator(\"body\").ariaSnapshot()`, a full-page screenshot, and every console error. It takes the base URL (and any other value) as command-line arguments. Run it with `node <script> <base-url>`.";
   }
   if (profile.ui.harness === "existing-cypress") {
-    return "this repo already has Cypress. Write each drive as a spec in the feature's evidence folder and run it with `cypress run --spec <file>` from the package that has Cypress, with screenshots and the DOM snapshot saved to the evidence folder.";
+    return "this repo already has Cypress. Write each drive as a spec in the feature's evidence folder and run it with `cypress run --spec <file>` from the package that has Cypress. Save screenshots, console errors, and any DOM snapshot to the evidence folder. A DOM snapshot is not an ARIA snapshot; if the harness cannot capture ARIA, use an available browser harness that can for checks that require it.";
   }
   return "use the Playwright MCP tools (`browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot` for the ARIA snapshot, `browser_take_screenshot`, `browser_console_messages`), saving each output into the feature's evidence folder.";
 }

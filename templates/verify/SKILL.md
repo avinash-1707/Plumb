@@ -5,7 +5,7 @@ description: "Drive {{plumb:app}} ({{plumb:surface}}) the way a user does and ca
 
 # Verify {{plumb:app}}
 
-Drive the real app on the real user path and keep the proof. Follow the sections in order: Launch, Doctor, Drive, Evidence, Cleanup. The feature map in `features/` says what to drive; `features/README.md` is its index.
+Drive the real app on the real user path and keep the proof. Follow Launch, Doctor, Drive, Evidence, and Cleanup, then obtain the independent review below. The feature map in `features/` says what to drive; `features/README.md` is its index.
 
 Run every shell command as its own Bash call, exactly as written: no `;`, `&&`, pipes, redirects, or `echo $?`. Sessions allow commands one by one (`plumb`, `node`, `curl`), so a chained command is refused even when each part alone would run. Create folders and files with the Write tool, and capture command output from a drive script, not with shell redirects.
 
@@ -15,7 +15,7 @@ Run every shell command as its own Bash call, exactly as written: no `;`, `&&`, 
 {{plumb:launch}}
 <!-- plumb:managed:end launch -->
 
-{{fill: The exact launch command for this app, as a fenced sh block: `plumb verify --launch` plus one `--env 'NAME=value'` per variable that must follow another run target's port or the run id (use {port:<target>} and {runId}), or the bare command when nothing needs wiring. Then any data isolation this run needs (a disposable database name via {runId}, a temp data dir), or one sentence saying why isolation is impossible here and that you must never drive an instance this run didn't start.}}
+{{fill: The exact launch command for this app, as a fenced sh block: `plumb verify --launch --expect .plumb/cache/expect.json` plus one `--env 'NAME=value'` per variable that must follow another run target's port or the run id (use {port:<target>} and {runId}). Then any data isolation this run needs (a disposable database name via {runId}, a temp data dir), or one sentence saying why isolation is impossible here and that you must never drive an instance this run didn't start.}}
 
 ## Doctor
 
@@ -38,11 +38,39 @@ It is read-only. It checks that every run target's process group is alive, that 
 ## Evidence
 
 <!-- plumb:managed:start evidence -->
+Before launching, write `.plumb/cache/expect.json` from the change's intent (task, commit message, PR, or issue) and the recipes' `Expect:` lines. Use the recipe as intent for routine verification. Never infer expected results from how the change is implemented or from a trial response. Example:
+
+```json
+{
+  "schemaVersion": 1,
+  "intent": "Users can fetch an existing order and get a not-found response for a missing one.",
+  "intentSource": "task",
+  "features": [
+    {
+      "id": "orders",
+      "subFeatures": [
+        {
+          "id": "fetch",
+          "checks": [{ "kind": "json", "artifact": "orders/fetch.http.json", "path": "response.body.id", "equals": "order-123" }]
+        },
+        {
+          "id": "missing-order",
+          "control": true,
+          "checks": [{ "kind": "json", "artifact": "orders/missing.http.json", "path": "response.status", "equals": 404 }]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Each check uses one assertion: JSON uses a dot path (numeric segments index arrays, `""` means the whole document) and `equals`, `contains`, `exists: true`, or `absent: true`. Text uses `contains`, `notContains`, or `matches` (a JavaScript regex source without flags). Artifact paths are relative to the run directory under the feature id. Missing or unreadable artifacts fail their checks. Launch locks the expectation file by hash; never change its locked copy.
+
 Write everything for a run under `.plumb/evidence/<run-id>/<feature-id>/`, where `<run-id>` is the id `plumb verify --launch` printed.
 
-- UI proof: an ARIA snapshot and a screenshot with the app's identity visible, plus the console errors seen during the drive.
-- API proof: the request, the response status, and the response body.
-- CLI proof: the command, stdout, stderr, and the exit code.
+- UI proof: `<name>.aria.yml` (ARIA snapshot text), `<name>.png` (screenshot with the app's identity visible), and `console.log` (console errors seen during the drive).
+- API proof: `<name>.http.json` with `request: { method, url, body? }` and `response: { status, headers, body }`. Parse JSON bodies and keep other bodies as text.
+- CLI proof: `<name>.cli.json` with `command` (argument array), `exitCode`, `stdout`, and `stderr`.
 - Mutation proof: a second, read-only view of the stored value (re-fetch, re-open, or a database read).
 
 When the drive is done, write two files in the run directory:
@@ -68,11 +96,16 @@ When the drive is done, write two files in the run directory:
         }
       ]
     }
-  ]
+  ],
+  "logErrors": []
 }
 ```
 
 `status` is `verified` (driven on the real user path, with artifacts), `failed` (driven, and the behavior was wrong), or `verified-unreachable` (could not be reached: add `"prerequisite"` naming what was missing). A sub-feature you skipped is never reported as verified through a different path.
+
+Inspect the target and service logs listed in `run.json`. The CLI scans them for uncaught errors, HTTP 5xx access lines, and other configured patterns. In `report.json`, add a `logErrors` entry only for an error actually caused by a locked negative control: `{ "at": "logs/<file>.log:<line>", "subFeature": "<feature-id>/<control-id>", "reason": "<why the control caused it>" }`. Leave unexpected errors unexplained; they block proof.
+
+After cleanup, unless `.plumb/config.json` explicitly sets `verify.refute` to `false`, use the Agent tool to launch `plumb:evidence-refuter` in fresh context with the run directory. Save the agent's JSON unchanged as `<run-dir>/refute.json` before stamp, PR acceptance, or sync. Treat `refuted` and `insufficient` as failures to prove the claim: address the reason and re-drive in a new run. Never edit verdicts.
 <!-- plumb:managed:end evidence -->
 
 ## Cleanup
@@ -93,8 +126,8 @@ It stops exactly the process groups and services the launch recorded, never anyt
 
 <!-- plumb:managed:start helpers -->
 - `.plumb/bin/doctor <run-id>`: the Doctor check above. Executable; app-specific checks go below its managed block.
-- `plumb verify --launch`, `--doctor <run-id>`, `--cleanup <run-id>`: start, check, and tear down a run (Plumb's CLI).
-- `plumb verify --plan`: which features the staged changes touch, and their recipe files.
+- `plumb verify --launch --expect <file>`, `--doctor <run-id>`, `--cleanup <run-id>`: lock checks and start, check, and tear down a run (Plumb's CLI).
+- `plumb verify --plan`: which features the staged changes touch, why, their recipe files, and any uncovered entry points.
 <!-- plumb:managed:end helpers -->
 
 ## Proof standards
@@ -107,6 +140,6 @@ It stops exactly the process groups and services the launch recorded, never anyt
 - Don't trust dry-run or test-mode flags. Observe what they actually skip (files, network, git refs).
 - An unreachable entry point is reported as `verified-unreachable` with the attempted route and the unmet prerequisite.
 - Never drive an instance that hasn't passed Doctor since it last did something surprising.
-- A check proves nothing unless it can fail. When a recipe is new or changed, run a negative control once on the same user path (an input the app must reject, a record that doesn't exist, an expected value that can't occur) and confirm the observation tells the two apart. Record a control the app correctly rejected as its own sub-feature with status `verified` and `observed` naming what was rejected; `failed` is only for wrong app behavior.
+- Every feature needs a successful normal drive and a negative control on the same user path in every run. Use an input the app must reject, a missing record, or a value that can't occur. Check for the specific rejection or absence, not just that the happy-path result is missing. Record an observed, correct rejection as its own `verified` sub-feature; `failed` is only for wrong app behavior.
 - Never weaken a check to make it pass: don't drop a step, loosen what you look for, or switch to an easier entry point after a failure. Either the recipe is wrong (fix it, then prove the fixed recipe on the same path) or the app is (report it as `failed`).
 <!-- plumb:managed:end proof-standards -->
