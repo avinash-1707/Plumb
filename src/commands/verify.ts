@@ -1,21 +1,22 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { loadConfig } from "../config.ts";
+import { type Config, loadConfig } from "../config.ts";
 import { CouldNotCompleteError, UsageError } from "../errors.ts";
 import { ExitCode } from "../exit-codes.ts";
-import { FEATURES_PATH, loadFeatures } from "../features.ts";
+import { type FeatureIndex, FEATURES_PATH, loadFeatures } from "../features.ts";
 import { listFiles, writeTree } from "../git.ts";
 import { matchesAny } from "../glob.ts";
 import { branchChanges, stagedChanges } from "../impact/changes.ts";
-import { computeImpact } from "../impact/impact.ts";
+import { computeImpact, type Impact } from "../impact/impact.ts";
 import type { Io } from "../io.ts";
 import { buildMap, isIgnored } from "../map/build.ts";
 import type { RepoMap } from "../map/types.ts";
 import { loadValidProfile } from "../profile/load.ts";
 import { loadLocal } from "../profile/local.ts";
 import { formatVerify } from "../profile/verify.ts";
-import { cleanup, doctor, launch, parseEnvOverrides } from "../verify/launch.ts";
+import { cleanup, doctor, InvalidExpectError, launch, parseEnvOverrides } from "../verify/launch.ts";
 import { runDir, skillDir } from "../verify/paths.ts";
+import { checkProof } from "../verify/proof.ts";
 import { checkStamp, writeDeepStamp } from "../verify/report.ts";
 import { scaffold } from "../verify/scaffold.ts";
 import { featureFreshness, syncFeatures } from "../verify/sync.ts";
@@ -27,7 +28,8 @@ export const VERIFY_USAGE = `Usage:
   plumb verify --scaffold                   Write the verify skill skeleton (as a draft), features.json, and doctor helper
   plumb verify --edit                       Copy the published skill into the draft directory for changes
   plumb verify --publish                    Validate the draft and move it into .claude/skills/
-  plumb verify --launch [--env K=V ...]     Start services and run targets for one run; prints the run id
+  plumb verify --launch [--expect <path>] [--ref <commit-ish>] [--env K=V ...]
+                                             Lock checks and start one run, optionally from a detached commit
   plumb verify --doctor <run-id>            Read-only health check of a launched run
   plumb verify --cleanup <run-id>           Tear down what the run started, then check its evidence survived
   plumb verify --stamp <run-id>             Check the run's report and write the deep stamp for the staged tree
@@ -51,13 +53,14 @@ async function freshMap(root: string): Promise<{ map: RepoMap; files: string[] }
  * Features the given changes touch, from a fresh map of the working tree. `staged` is a commit's own change set, so
  * it honors `deepIgnore` like the commit hook does; a branch's changes (PR verification) do not.
  */
-async function touchedFeatures(root: string, changed: string[], staged: boolean): Promise<Array<{ id: string; tier: "fast-only" | "deep" }>> {
-  const config = loadConfig(root);
+async function verifyImpact(root: string, changed: string[], staged: boolean, config: Config, features: FeatureIndex): Promise<Impact> {
   const deepIgnore = staged ? (config.deepIgnore ?? []) : [];
-  const features = loadFeatures(root);
-  if (features === null) throw new CouldNotCompleteError(`${FEATURES_PATH} doesn't exist yet; /plumb-init generates it`);
   const { map } = await buildMap({ root, config, cache: "read-write" });
-  return computeImpact(map, changed.filter((f) => !isIgnored(f, config) && !matchesAny(f, deepIgnore)), features).features ?? [];
+  return computeImpact(map, changed.filter((f) => !isIgnored(f, config) && !matchesAny(f, deepIgnore)), features);
+}
+
+function uncoveredIssue(entry: Impact["uncoveredEntryPoints"][number]): string {
+  return `uncovered entry point ${entry.id} (${entry.location.file}:${String(entry.location.line)})`;
 }
 
 function formatIssues(issues: readonly SkillIssue[]): string {
@@ -75,6 +78,8 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
       publish: { type: "boolean" },
       edit: { type: "boolean" },
       launch: { type: "boolean" },
+      expect: { type: "string" },
+      ref: { type: "string" },
       env: { type: "string", multiple: true },
       doctor: { type: "string" },
       cleanup: { type: "string" },
@@ -96,7 +101,9 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
   if (modes.length !== 1) throw new UsageError(modes.length === 0 ? "verify needs one of --plan, --validate, --scaffold, --edit, --publish, --launch, --doctor, --cleanup, --stamp, --sync, --stale" : `choose one of --${modes.join(", --")}`);
   const mode = modes[0];
   if (values.staged === true && mode !== "plan") throw new UsageError("--staged only applies to --plan");
-  if (values.env !== undefined && mode !== "launch") throw new UsageError("--env only applies to --launch");
+  for (const flag of ["env", "expect", "ref"] as const) {
+    if (values[flag] !== undefined && mode !== "launch") throw new UsageError(`--${flag} only applies to --launch`);
+  }
   if (positionals.length > (mode === "plan" ? 1 : 0)) throw new UsageError(`unexpected argument "${positionals.at(-1) ?? ""}"`);
   // A run id names a directory under .plumb/evidence; reject one that could point elsewhere before touching anything.
   for (const id of [values.doctor, values.cleanup, values.stamp, values.sync]) if (id !== undefined) runDir(id);
@@ -113,12 +120,17 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
     const changed = base === undefined ? stagedChanges(root) : branchChanges(root, base).files;
     const dir = skillDir(profile.app.slug);
     const features = loadFeatures(root);
-    const touched = (await touchedFeatures(root, changed, base === undefined)).map((f) => ({ ...f, recipe: `${dir}/${features?.features.find((x) => x.id === f.id)?.file ?? ""}` }));
+    if (features === null) throw new CouldNotCompleteError(`${FEATURES_PATH} doesn't exist yet; /plumb-init generates it`);
+    const impact = await verifyImpact(root, changed, base === undefined, loadConfig(root), features);
+    const touched = (impact.features ?? []).map((f) => ({ ...f, recipe: `${dir}/${features.features.find((x) => x.id === f.id)?.file ?? ""}` }));
     const deep = touched.filter((f) => f.tier === "deep");
     const lines = [`skill: ${dir}/SKILL.md`, `changes: ${base === undefined ? "staged" : `${base}...HEAD`} (${String(changed.length)} files)`];
     if (touched.length === 0) lines.push("no mapped feature is touched; nothing to drive");
-    for (const f of touched) lines.push(`  ${f.tier === "deep" ? "drive" : "skip "} ${f.id} (${f.tier})  ${f.recipe}`);
-    out({ skill: `${dir}/SKILL.md`, changedFiles: changed.length, features: touched, drive: deep.map((f) => f.id) }, `${lines.join("\n")}\n`);
+    for (const f of touched) {
+      lines.push(`  ${f.tier === "deep" ? "drive" : "skip "} ${f.id} (${f.tier})  ${f.recipe}`, ...f.reasons.map((r) => `    ${r}`));
+    }
+    lines.push(...impact.uncoveredEntryPoints.map((e) => `  ${uncoveredIssue(e)}`));
+    out({ skill: `${dir}/SKILL.md`, changedFiles: changed.length, features: touched, drive: deep.map((f) => f.id), uncoveredEntryPoints: impact.uncoveredEntryPoints }, `${lines.join("\n")}\n`);
     return ExitCode.Ok;
   }
 
@@ -160,7 +172,17 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
 
   if (mode === "launch") {
     const profile = loadValidProfile(root);
-    const result = await launch(root, profile, loadLocal(root), parseEnvOverrides(values.env ?? []));
+    let result;
+    try {
+      result = await launch(root, profile, loadLocal(root), parseEnvOverrides(values.env ?? []), {
+        ...(values.expect === undefined ? {} : { expect: values.expect }),
+        ...(values.ref === undefined ? {} : { ref: values.ref }),
+      });
+    } catch (err) {
+      if (!(err instanceof InvalidExpectError)) throw err;
+      out({ ok: false, issues: err.issues }, `not launched:\n${err.issues.map((i) => `  ✗ ${i}`).join("\n")}\n`);
+      return ExitCode.CheckFailed;
+    }
     const text = result.ok
       ? [`launched run ${result.runId}`, `tree ${result.tree}`, ...result.targets.map((t) => `  ${t.name}: ${t.url ?? (t.port === null ? "no port" : `port ${String(t.port)}`)}`), `evidence: ${result.evidenceDir}/`, `when done: plumb verify --cleanup ${result.runId}`, ""].join("\n")
       : formatVerify({ ok: false, evidenceDir: result.evidenceDir, steps: result.steps, teardown: result.teardown });
@@ -203,10 +225,17 @@ export async function verifyCommand(argv: readonly string[], io: Io): Promise<Ex
   const runId = values.stamp ?? "";
   const features = loadFeatures(root);
   if (features === null) throw new CouldNotCompleteError(`${FEATURES_PATH} doesn't exist yet; /plumb-init generates it`);
-  const touchedDeep = (await touchedFeatures(root, stagedChanges(root), true)).filter((f) => f.tier === "deep").map((f) => f.id);
+  const config = loadConfig(root);
+  const impact = await verifyImpact(root, stagedChanges(root), true, config, features);
+  const touchedDeep = (impact.features ?? []).filter((f) => f.tier === "deep").map((f) => f.id);
   const check = checkStamp(root, runId, writeTree(root), features, touchedDeep);
-  if (!check.ok) {
-    out({ ok: false, issues: check.issues }, `not stamped:\n${check.issues.map((i) => `  ✗ ${i}`).join("\n")}\n`);
+  const issues = [...new Set([
+    ...check.issues,
+    ...checkProof(root, runId, touchedDeep, config),
+    ...(config.verify?.uncovered?.commit === "block" ? impact.uncoveredEntryPoints.map(uncoveredIssue) : []),
+  ])];
+  if (issues.length > 0) {
+    out({ ok: false, issues }, `not stamped:\n${issues.map((i) => `  ✗ ${i}`).join("\n")}\n`);
     return ExitCode.CheckFailed;
   }
   const stamp = writeDeepStamp(root, runId, check);

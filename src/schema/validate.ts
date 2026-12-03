@@ -18,6 +18,8 @@ export const SCHEMA_NAMES = [
   "knowledge/frontend",
   "knowledge/risk",
   "verify-report",
+  "verify-expect",
+  "verify-refute",
 ] as const;
 export type SchemaName = (typeof SCHEMA_NAMES)[number];
 

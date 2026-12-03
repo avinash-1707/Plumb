@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -9,14 +10,14 @@ import { buildMap } from "../src/map/build.ts";
 import { listFiles } from "../src/git.ts";
 import type { Profile } from "../src/profile/types.ts";
 import { cleanup, doctor, expandPlaceholders, launch, loadState, probeOnPort } from "../src/verify/launch.ts";
-import { checkStamp, writeDeepStamp } from "../src/verify/report.ts";
+import { checkStamp } from "../src/verify/report.ts";
 import { featureFreshness, syncFeatures } from "../src/verify/sync.ts";
 import type { FeatureIndex } from "../src/features.ts";
 import { draftFeatures, scaffold } from "../src/verify/scaffold.ts";
 import { render } from "../src/template.ts";
 import { checkSkill, publishDraft } from "../src/verify/validate.ts";
 import { main } from "../src/main.ts";
-import { makeProject } from "./helpers/project.ts";
+import { commit, makeProject } from "./helpers/project.ts";
 
 const cmd = (c: string, timeoutSec = 20): { cmd: string; cwd: string; timeoutSec: number } => ({ cmd: c, cwd: ".", timeoutSec });
 const noLocal = { env: {}, services: {}, notes: [] };
@@ -64,6 +65,26 @@ async function run(args: string[]): Promise<{ code: number; stdout: string; stde
   return { code, stdout, stderr };
 }
 
+function lockProof(dir: string, runId: string, fixtures: Array<{ id: string; sub: string; artifact: string; contains: string }>) {
+  const features = fixtures.map(({ id, sub, artifact, contains }) => ({
+    id,
+    subFeatures: [
+      { id: sub, checks: [{ kind: "text", artifact, contains }] },
+      { id: "reject", control: true, checks: [{ kind: "text", artifact: `${id}/reject.txt`, contains: "400 invalid item" }] },
+    ],
+  }));
+  for (const { id } of features) writeFileSync(path.join(dir, id, "reject.txt"), "400 invalid item");
+  const text = JSON.stringify({ schemaVersion: 1, intent: "Accept valid orders and reject invalid items.", intentSource: "task", features });
+  writeFileSync(path.join(dir, "expect.json"), text);
+  writeFileSync(path.join(dir, "refute.json"), JSON.stringify({
+    schemaVersion: 1, runId, reviewer: "evidence-refuter",
+    verdicts: features.flatMap(({ id, subFeatures }) => subFeatures.map((s) => ({ feature: id, subFeature: s.id, verdict: "confirmed", reason: "The request and response match the expectation." }))),
+  }));
+  return { sha256: createHash("sha256").update(text).digest("hex"), lockedAt: "2026-10-18T00:00:00Z" };
+}
+
+const rejected = (id: string) => ({ id: "reject", status: "verified", entryPoint: "/", artifacts: [`${id}/reject.txt`], observed: "400 invalid item" });
+
 // An HTTP server on $PORT that answers /health, and /upstream with the API_URL it was given; it also spawns a
 // grandchild so teardown has to kill the whole group.
 const SERVER = `
@@ -94,6 +115,71 @@ describe("launch placeholders and probes", () => {
 });
 
 describe("launch, doctor, cleanup", () => {
+  it("locks --expect, drives the detached --ref with its setup and ignored env, and keeps evidence after cleanup", async () => {
+    const server = `
+const fs = require("node:fs");
+require("node:http").createServer((_req, res) => res.end(
+  "base:" + fs.readFileSync("ready.txt", "utf8") + ":" + fs.readFileSync(".env.local", "utf8") + ":" + fs.existsSync(".env.untracked")
+)).listen(Number(process.env.PORT), "127.0.0.1");`;
+    const profile = profileWith({
+      install: { ...cmd("node -e \"require('node:fs').writeFileSync('install.txt', 'installed')\""), cwd: "apps/api" },
+      build: { ...cmd("node -e \"require('node:fs').copyFileSync('install.txt', 'ready.txt')\""), cwd: "apps/api" },
+      run: [{ name: "api", start: { ...cmd("node server.cjs"), cwd: "apps/api" }, ready: { kind: "http", url: "http://127.0.0.1:4000/", expectStatus: 200 }, stop: "signal", port: 4000, portEnv: "PORT" }],
+    });
+    const root = makeProject({ "package.json": "{}", "apps/api/server.cjs": server, ".gitignore": "apps/api/.env.local\n", ".plumb/profile.json": JSON.stringify(profile) });
+    const baseTree = writeTree(root);
+    const baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    commit(root, { "apps/api/server.cjs": server.replace("base:", "head:") }, "new behavior");
+    writeFileSync(path.join(root, "apps/api/.env.local"), "copied");
+    writeFileSync(path.join(root, "apps/api/.env.untracked"), "not ignored");
+    const draft = '{"schemaVersion":1,"intent":"Confirm the base response","intentSource":"task","features":[]}\n';
+    writeFileSync(path.join(root, "draft.json"), draft);
+    const result = await run(["verify", "--launch", "--expect", "draft.json", "--ref", "HEAD~1", "--cwd", root, "--json"]);
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    const launched = JSON.parse(result.stdout) as { runId: string; evidenceDir: string; targets: Array<{ url: string }> };
+    const dir = path.join(root, launched.evidenceDir);
+    const state = loadState(root, launched.runId);
+    const worktree = path.join(root, ".plumb/cache/worktrees", launched.runId);
+    try {
+      expect(state).toMatchObject({ ref: "HEAD~1", commit: baseCommit, tree: baseTree, worktree: path.relative(root, worktree), expect: { sha256: createHash("sha256").update(draft).digest("hex") } });
+      expect(state.expect?.lockedAt).toBe(state.startedAt);
+      expect(existsSync(path.join(worktree, ".git"))).toBe(true);
+      expect(await (await fetch(launched.targets[0]?.url ?? "")).text()).toBe("base:installed:copied:false");
+      expect(existsSync(path.join(root, "apps/api/install.txt"))).toBe(false);
+      expect(existsSync(path.join(dir, "logs/install.log"))).toBe(true);
+      expect(existsSync(path.join(dir, "logs/build.log"))).toBe(true);
+      writeFileSync(path.join(root, "draft.json"), "{}");
+      expect(readFileSync(path.join(dir, "expect.json"), "utf8")).toBe(draft);
+    } finally {
+      expect((await run(["verify", "--cleanup", launched.runId, "--cwd", root])).code).toBe(0);
+    }
+    expect(existsSync(worktree)).toBe(false);
+    expect(execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: root, encoding: "utf8" })).not.toContain(launched.runId);
+    expect(readFileSync(path.join(dir, "expect.json"), "utf8")).toBe(draft);
+    expect(existsSync(path.join(dir, "logs/run-api.log"))).toBe(true);
+  }, 20_000);
+
+  it("fails invalid --expect before install, launch or any run evidence", async () => {
+    const root = makeProject({ "package.json": "{}", ".plumb/profile.json": JSON.stringify(profileWith()), "bad.json": "{}" });
+    const result = await run(["verify", "--launch", "--expect", "bad.json", "--ref", "HEAD", "--cwd", root]);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain("must have required property 'intent'");
+    expect(existsSync(path.join(root, ".plumb/evidence"))).toBe(false);
+    expect(existsSync(path.join(root, ".plumb/cache/worktrees"))).toBe(false);
+  });
+
+  it("removes a detached worktree if setup fails, but keeps its installation log", async () => {
+    const root = makeProject({ "package.json": "{}" });
+    const result = await launch(root, profileWith({ install: cmd("node -e 'console.log(\"setup failed\"); process.exit(2)'") }), noLocal, {}, { ref: "HEAD" });
+    expect(result.ok).toBe(false);
+    expect(result.steps).toMatchObject([{ step: "install", status: "failed" }]);
+    const state = loadState(root, result.runId);
+    expect(state.cleanedUpAt).not.toBeNull();
+    expect(state.expect).toBeNull();
+    expect(existsSync(path.join(root, ".plumb/cache/worktrees", result.runId))).toBe(false);
+    expect(readFileSync(path.join(root, result.evidenceDir, "logs/install.log"), "utf8")).toContain("setup failed");
+  });
+
   it("runs targets on free ports, rewires loopback URLs, checks health, and tears down every group while keeping evidence", async () => {
     const root = makeProject({ "package.json": "{}", "server.js": SERVER });
     const profile = profileWith({
@@ -314,7 +400,7 @@ describe("scaffold and --validate", () => {
 describe("--stamp", () => {
   const FEATURES = { features: [{ id: "orders", file: "features/orders.md", paths: ["src/orders.js"], components: [], entryPoints: [], tier: "deep" as const }] };
 
-  function runWithReport(root: string, report: object, files: Record<string, string> = { "orders/response.json": "{}" }, launchedTree?: string): string {
+  function runWithReport(root: string, report: { tree: string; features: unknown[] }, files: Record<string, string> = { "orders/response.json": '{"status":201}' }, launchedTree?: string): string {
     const runId = "run-1";
     const dir = path.join(root, ".plumb/evidence", runId);
     for (const [rel, content] of Object.entries(files)) {
@@ -323,20 +409,48 @@ describe("--stamp", () => {
     }
     writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId, ...report }));
     writeFileSync(path.join(dir, "report.md"), "# Report\n");
-    writeFileSync(path.join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId, tree: launchedTree ?? (report as { tree: string }).tree, cleanedUpAt: "2026-10-18T00:00:00Z" }));
+    const expect = lockProof(dir, runId, [{ id: "orders", sub: "place", artifact: "orders/response.json", contains: '"status":201' }]);
+    writeFileSync(path.join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId, tree: launchedTree ?? report.tree, cleanedUpAt: "2026-10-18T00:00:00Z", expect, targets: [] }));
     return runId;
   }
-  const verified = { id: "orders", subFeatures: [{ id: "place", status: "verified", entryPoint: "POST /api/orders", artifacts: ["orders/response.json"], observed: "201" }] };
+  const verified = { id: "orders", subFeatures: [{ id: "place", status: "verified", entryPoint: "POST /api/orders", artifacts: ["orders/response.json"], observed: "201" }, rejected("orders")] };
 
-  it("stamps the staged tree when the report proves every touched deep feature", () => {
-    const root = makeProject({ "src/orders.js": "x" });
+  it("stamps the staged tree when the report proves every touched deep feature", async () => {
+    const orders = 'const express = require("express");\nconst app = express();\n';
+    const root = makeProject({
+      "package.json": '{"dependencies":{"express":"5.0.0"}}',
+      "src/orders.js": orders,
+      ".plumb/profile.json": JSON.stringify(profileWith()),
+      ".plumb/features.json": JSON.stringify(FEATURES),
+      ".plumb/config.json": '{"schemaVersion":1,"verify":{"uncovered":{"commit":"block"}}}',
+    });
+    writeFileSync(path.join(root, "src/orders.js"), `${orders}app.post("/orders", (_req, res) => res.sendStatus(201));\n`);
+    execFileSync("git", ["add", "src/orders.js"], { cwd: root });
     const tree = writeTree(root);
     const runId = runWithReport(root, { tree, features: [verified] });
     const check = checkStamp(root, runId, tree, FEATURES, ["orders"]);
     expect(check).toMatchObject({ ok: true, issues: [], verified: ["orders"] });
-    const stamp = writeDeepStamp(root, runId, check);
-    expect(stamp).toBe(`.plumb/stamps/deep-${tree}`);
+    const plan = await run(["verify", "--plan", "--cwd", root]);
+    expect(plan.code, plan.stderr).toBe(0);
+    expect(plan.stdout).toContain("paths: src/orders.js");
+    expect(plan.stdout).toContain("uncovered entry point entry:http:POST /orders (src/orders.js:3)");
+    const uncovered = await run(["verify", "--stamp", runId, "--cwd", root, "--json"]);
+    expect(uncovered.code).toBe(1);
+    expect(JSON.parse(uncovered.stdout)).toMatchObject({ issues: ["uncovered entry point entry:http:POST /orders (src/orders.js:3)"] });
+    writeFileSync(path.join(root, ".plumb/config.json"), '{"schemaVersion":1}');
+    const pass = await run(["verify", "--stamp", runId, "--cwd", root, "--json"]);
+    expect(pass.code, pass.stderr || pass.stdout).toBe(0);
+    const stamp = `.plumb/stamps/deep-${tree}`;
+    expect(JSON.parse(pass.stdout)).toMatchObject({ stamp });
     expect(JSON.parse(readFileSync(path.join(root, stamp), "utf8"))).toMatchObject({ tree, runId, report: ".plumb/evidence/run-1/report.md", features: ["orders"] });
+    rmSync(path.join(root, stamp));
+    writeFileSync(path.join(root, ".plumb/evidence/run-1/orders/response.json"), '{"status":500}');
+    rmSync(path.join(root, ".plumb/evidence/run-1/refute.json"));
+    const fail = await run(["verify", "--stamp", runId, "--cwd", root]);
+    expect(fail.code).toBe(1);
+    expect(fail.stdout).toContain("orders/place: verified claim contradicts the evidence");
+    expect(fail.stdout).toContain("refute.json doesn't exist");
+    expect(existsSync(path.join(root, stamp))).toBe(false);
   });
 
   it("trusts the tree recorded at launch, not the one the report claims", () => {
@@ -369,7 +483,7 @@ describe("--stamp", () => {
 
 describe("--sync and feature freshness", () => {
   const feature = (id: string, paths: string[]) => ({ id, file: `features/${id}.md`, paths, components: [], entryPoints: [], tier: "deep" as const });
-  const verifiedReport = (id: string) => ({ id, subFeatures: [{ id: "main", status: "verified", entryPoint: "/", artifacts: [`${id}/proof.txt`], observed: "ok" }] });
+  const verifiedReport = (id: string) => ({ id, subFeatures: [{ id: "main", status: "verified", entryPoint: "/", artifacts: [`${id}/proof.txt`], observed: "ok" }, rejected(id)] });
   const git = (root: string, ...args: string[]): string =>
     execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
 
@@ -388,7 +502,8 @@ describe("--sync and feature freshness", () => {
     }
     writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId: "run-1", tree, features }));
     writeFileSync(path.join(dir, "report.md"), "# Report\n");
-    writeFileSync(path.join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId: "run-1", tree, cleanedUpAt: "2026-10-18T00:00:00Z" }));
+    const expect = lockProof(dir, "run-1", ["orders", "cart"].map((id) => ({ id, sub: "main", artifact: `${id}/proof.txt`, contains: "ok" })));
+    writeFileSync(path.join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId: "run-1", tree, cleanedUpAt: "2026-10-18T00:00:00Z", expect, targets: [] }));
     return "run-1";
   }
 
@@ -450,6 +565,17 @@ describe("--sync and feature freshness", () => {
     expect(syncFeatures(root, "run-1", load(root)).skipped).toEqual([{ id: "orders", reason: "a sub-feature failed" }]);
   });
 
+  it("does not sync a reported pass that fails its locked check", () => {
+    const root = setup();
+    finishedRun(root, writeTree(root), [verifiedReport("orders"), verifiedReport("cart")]);
+    writeFileSync(path.join(root, ".plumb/evidence/run-1/orders/reject.txt"), "201 Created");
+    const result = syncFeatures(root, "run-1", load(root));
+    expect(result.synced).toEqual(["cart"]);
+    expect(result.skipped).toEqual([{ id: "orders", reason: 'orders/reject: verified claim contradicts the evidence; expected orders/reject.txt contains "400 invalid item"; actual "201 Created"' }]);
+    expect(load(root).features[0]?.syncedAt).toBeUndefined();
+    expect(load(root).features[1]?.syncedAt).toBe(result.commit);
+  });
+
   it("reads paths relative to a Plumb root in a repo subdirectory", () => {
     const repo = makeProject({ "pkg/src/orders.js": "1", "other/src/orders.js": "1" });
     const head = git(repo, "rev-parse", "HEAD");
@@ -478,6 +604,8 @@ describe("plumb verify CLI", () => {
     expect((await run(["verify"])).code).toBe(3);
     expect((await run(["verify", "--plan", "--validate"])).code).toBe(3);
     expect((await run(["verify", "--validate", "--env", "A=1"])).code).toBe(3);
+    expect((await run(["verify", "--validate", "--expect", "expect.json"])).code).toBe(3);
+    expect((await run(["verify", "--validate", "--ref", "HEAD"])).code).toBe(3);
     expect((await run(["verify", "--doctor", "../../etc"])).code).toBe(3);
   });
 

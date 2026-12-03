@@ -318,10 +318,11 @@ export function logTail(logFile: string, lines = TAIL_LINES): string[] {
 }
 
 /** Waits until the probe passes for a detached group, the group dies, or the timeout runs out. */
-export async function waitReadyDetached(probe: ReadinessProbe, pgid: number, logFile: string, timeoutSec: number): Promise<{ ok: boolean; reason?: string }> {
+export async function waitReadyDetached(probe: ReadinessProbe, pgid: number, logFile: string, timeoutSec: number, signal?: AbortSignal): Promise<{ ok: boolean; reason?: string }> {
   const deadline = Date.now() + timeoutSec * 1000;
   const pattern = probe.kind === "log" ? new RegExp(probe.pattern) : null;
   for (;;) {
+    if (signal?.aborted === true) return { ok: false, reason: "launch interrupted" };
     const ready = pattern === null ? await probeNow(probe) : logTail(logFile, Number.MAX_SAFE_INTEGER).some((l) => pattern.test(l));
     if (ready) return { ok: true };
     if (!groupAlive(pgid)) return { ok: false, reason: "exited before it was ready" };

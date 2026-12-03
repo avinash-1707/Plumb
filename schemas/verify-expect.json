@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plumb:/schemas/verify-expect.json",
+  "title": "Plumb locked verification expectations",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "intent", "intentSource", "features"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "intent": { "type": "string", "minLength": 1 },
+    "intentSource": { "enum": ["commit-message", "task", "pr", "issue", "recipe"] },
+    "features": { "type": "array", "items": { "$ref": "#/$defs/feature" } }
+  },
+  "$defs": {
+    "feature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "subFeatures"],
+      "properties": {
+        "id": { "$ref": "common.json#/$defs/kebabId" },
+        "subFeatures": { "type": "array", "items": { "$ref": "#/$defs/subFeature" } }
+      }
+    },
+    "subFeature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "checks"],
+      "properties": {
+        "id": { "$ref": "common.json#/$defs/kebabId" },
+        "control": { "type": "boolean" },
+        "introduced": { "type": "boolean" },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "oneOf": [{ "$ref": "#/$defs/jsonCheck" }, { "$ref": "#/$defs/textCheck" }] }
+        }
+      }
+    },
+    "jsonCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "artifact", "path"],
+      "properties": {
+        "kind": { "const": "json" },
+        "artifact": { "type": "string", "minLength": 1 },
+        "path": { "type": "string" },
+        "describe": { "type": "string" },
+        "equals": {},
+        "contains": {},
+        "exists": { "const": true },
+        "absent": { "const": true }
+      },
+      "oneOf": [
+        { "properties": { "equals": {} }, "required": ["equals"] },
+        { "properties": { "contains": {} }, "required": ["contains"] },
+        { "properties": { "exists": {} }, "required": ["exists"] },
+        { "properties": { "absent": {} }, "required": ["absent"] }
+      ]
+    },
+    "textCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "artifact"],
+      "properties": {
+        "kind": { "const": "text" },
+        "artifact": { "type": "string", "minLength": 1 },
+        "describe": { "type": "string" },
+        "contains": { "type": "string" },
+        "notContains": { "type": "string" },
+        "matches": { "type": "string" }
+      },
+      "oneOf": [
+        { "properties": { "contains": {} }, "required": ["contains"] },
+        { "properties": { "notContains": {} }, "required": ["notContains"] },
+        { "properties": { "matches": {} }, "required": ["matches"] }
+      ]
+    }
+  }
+}

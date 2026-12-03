@@ -1,9 +1,11 @@
 import { writeFileSync } from "node:fs";
 import path from "node:path";
+import { loadConfig } from "../config.ts";
 import { CouldNotCompleteError } from "../errors.ts";
 import { FEATURES_PATH, type FeatureIndex } from "../features.ts";
 import { changedBetween, headCommit } from "../git.ts";
 import { matchesAny } from "../glob.ts";
+import { checkProof } from "./proof.ts";
 import { checkRun } from "./report.ts";
 
 /**
@@ -51,6 +53,7 @@ export function syncFeatures(root: string, runId: string, features: FeatureIndex
   if (sinceDrive === null) throw new CouldNotCompleteError(`can't read the tree run ${runId} drove`);
 
   const result: SyncResult = { commit, synced: [], skipped: [] };
+  const config = loadConfig(root);
   const known = new Map(features.features.map((f) => [f.id, f]));
   for (const reported of run.report.features) {
     const feature = known.get(reported.id);
@@ -58,7 +61,11 @@ export function syncFeatures(root: string, runId: string, features: FeatureIndex
     else if (reported.subFeatures.some((s) => s.status === "failed")) result.skipped.push({ id: reported.id, reason: "a sub-feature failed" });
     else if (!reported.subFeatures.some((s) => s.status === "verified")) result.skipped.push({ id: reported.id, reason: "nothing was verified (only unreachable)" });
     else if (sinceDrive.some((f) => matchesAny(f, feature.paths))) result.skipped.push({ id: reported.id, reason: "its code changed after the drive; commit what was driven, or verify again" });
-    else result.synced.push(reported.id);
+    else {
+      const issues = checkProof(root, runId, [reported.id], config);
+      if (issues.length > 0) result.skipped.push({ id: reported.id, reason: issues.join("; ") });
+      else result.synced.push(reported.id);
+    }
   }
   if (result.synced.length > 0) {
     const updated: FeatureIndex = { ...features, features: features.features.map((f) => (result.synced.includes(f.id) ? { ...f, syncedAt: commit } : f)) };

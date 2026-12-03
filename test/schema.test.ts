@@ -77,6 +77,15 @@ describe("schemas", () => {
     expect(issuesWith("features", ["features", 0, "tier"], "slow")).toContain("/features/0/tier");
   });
 
+  it.each([
+    { kind: "json", artifact: "orders/data.json", path: "value" },
+    { kind: "json", artifact: "orders/data.json", path: "", equals: 4, exists: true },
+    { kind: "text", artifact: "orders/data.txt", contains: "ok", notContains: "oops" },
+    { kind: "text", artifact: "orders/data.txt", contains: 4 },
+  ])("requires exactly one correctly typed assertion in %j", (check) => {
+    expect(issuesWith("verify-expect", ["features", 0, "subFeatures", 0, "checks"], [check])).toContain("/features/0/subFeatures/0/checks/0");
+  });
+
   it("names the unexpected key in a config", () => {
     const result = validate("config", { schemaVersion: 1, strategies: "web-app" });
     expect(result).toEqual({ ok: false, issues: [{ path: "/", message: "must NOT have additional properties (strategies)" }] });

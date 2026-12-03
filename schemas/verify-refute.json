@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plumb:/schemas/verify-refute.json",
+  "title": "Plumb verification refuter verdicts",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runId", "reviewer", "verdicts"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "runId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+    "reviewer": { "type": "string", "minLength": 1 },
+    "verdicts": { "type": "array", "items": { "$ref": "#/$defs/verdict" } }
+  },
+  "$defs": {
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature", "subFeature", "verdict", "reason"],
+      "properties": {
+        "feature": { "$ref": "common.json#/$defs/kebabId" },
+        "subFeature": { "$ref": "common.json#/$defs/kebabId" },
+        "verdict": { "enum": ["confirmed", "refuted", "insufficient"] },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
