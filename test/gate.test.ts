@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { hookCommand } from "../src/commands/hooks.ts";
 import { renderGate } from "../src/gate/script.ts";
 import { claudePreCommit, findCommits } from "../src/hooks/claude.ts";
 import { detectHookSetup, installHooks, uninstallHooks } from "../src/hooks/install.ts";
@@ -279,40 +280,40 @@ describe("Claude Code pre-commit hook", () => {
   }
   const payload = (root: string, command: string): unknown => ({ tool_name: "Bash", tool_input: { command }, cwd: root, hook_event_name: "PreToolUse" });
 
-  it("allows non-commits and commits that touch no deep feature, running the fast tier once per tree", () => {
+  it("allows non-commits and commits that touch no deep feature, running the fast tier once per tree", async () => {
     const root = project();
-    expect(claudePreCommit(payload(root, "pnpm test"))).toEqual({ block: false, reason: "" });
+    expect(await claudePreCommit(payload(root, "pnpm test"))).toEqual({ block: false, reason: "" });
     writeFileSync(path.join(root, "src/app.js"), "2");
     git(root, "add", "src/app.js");
-    expect(claudePreCommit(payload(root, "git commit -m x")).block).toBe(false);
-    expect(claudePreCommit(payload(root, "git commit -m x")).block).toBe(false);
+    expect((await claudePreCommit(payload(root, "git commit -m x"))).block).toBe(false);
+    expect((await claudePreCommit(payload(root, "git commit -m x"))).block).toBe(false);
     // The git hook would run gate.sh too; the stamp makes it a no-op.
     expect(gate(root).stdout).toContain("already passed");
     expect(runs(root)).toEqual(["typecheck"]);
   });
 
-  it("leaves repositories without Plumb alone", () => {
+  it("leaves repositories without Plumb alone", async () => {
     const root = makeProject({ "a.txt": "1" });
     writeFileSync(path.join(root, "a.txt"), "2");
     git(root, "add", "a.txt");
-    expect(claudePreCommit(payload(root, "git commit -am x 2> /dev/null"))).toEqual({ block: false, reason: "" });
+    expect(await claudePreCommit(payload(root, "git commit -am x 2> /dev/null"))).toEqual({ block: false, reason: "" });
   });
 
-  it("blocks a failing fast tier with the gate's report", () => {
+  it("blocks a failing fast tier with the gate's report", async () => {
     const root = project();
     writeFileSync(path.join(root, "FAIL"), "");
     writeFileSync(path.join(root, "src/app.js"), "2");
     git(root, "add", "src/app.js");
-    const decision = claudePreCommit(payload(root, "git commit -m x"));
+    const decision = await claudePreCommit(payload(root, "git commit -m x"));
     expect(decision.block).toBe(true);
     expect(decision.reason).toContain("✗ plumb gate failed: typecheck");
   });
 
-  it("blocks a deep feature until a deep stamp exists for this exact tree; PLUMB_SKIP is allowed and logged", () => {
+  it("blocks a deep feature until a deep stamp exists for this exact tree; PLUMB_SKIP is allowed and logged", async () => {
     const root = project();
     writeFileSync(path.join(root, "src/orders.js"), "2");
     // -a: the hook must see the change git would stage at commit time.
-    const blocked = claudePreCommit(payload(root, "git commit -am x"));
+    const blocked = await claudePreCommit(payload(root, "git commit -am x"));
     expect(blocked.block).toBe(true);
     expect(blocked.reason).toContain("Run /plumb-verify orders (the plumb-verify skill), then commit again.");
 
@@ -320,18 +321,77 @@ describe("Claude Code pre-commit hook", () => {
     const tree = git(root, "write-tree").trim();
     mkdirSync(path.join(root, ".plumb/stamps"), { recursive: true });
     writeFileSync(path.join(root, `.plumb/stamps/deep-${tree}`), "{}");
-    expect(claudePreCommit(payload(root, "git commit -m x")).block).toBe(false);
+    expect((await claudePreCommit(payload(root, "git commit -m x"))).block).toBe(false);
 
     writeFileSync(path.join(root, "src/orders.js"), "3");
     git(root, "add", "src/orders.js");
-    expect(claudePreCommit(payload(root, "git commit -m x")).block).toBe(true);
-    expect(claudePreCommit(payload(root, "PLUMB_SKIP=1 git commit -m x")).block).toBe(false);
+    expect((await claudePreCommit(payload(root, "git commit -m x"))).block).toBe(true);
+    expect((await claudePreCommit(payload(root, "PLUMB_SKIP=1 git commit -m x"))).block).toBe(false);
     expect(readFileSync(path.join(root, ".plumb/cache/bypass.log"), "utf8")).toMatch(/\t[0-9a-f]{40}\tPLUMB_SKIP=1 git commit -m x\n$/);
+  });
+
+  it("requires a deep stamp when the staged change is in an imported shared package", async () => {
+    const root = projectWithGate({ lint: cmd(COUNT("lint")) }, {
+      "apps/shop/package.json": '{"name":"shop","type":"module"}',
+      "apps/shop/orders.js": 'import { price } from "../../packages/shared/price.js";\nexport const total = price;',
+      "packages/shared/package.json": '{"name":"shared","type":"module"}',
+      "packages/shared/price.js": "export const price = 1;",
+      ".plumb/features.json": JSON.stringify({ features: [{ id: "orders", file: "features/orders.md", paths: ["apps/shop/orders.js"], components: ["component:shop"], entryPoints: [], tier: "deep" }] }),
+    });
+    writeFileSync(path.join(root, "packages/shared/price.js"), "export const price = 2;");
+    git(root, "add", "packages/shared/price.js");
+    const input = payload(root, "git commit -m x");
+    const blocked = await claudePreCommit(input);
+    expect(blocked.block).toBe(true);
+    expect(blocked.reason).toContain("Run /plumb-verify orders ");
+    expect(runs(root)).toEqual([]);
+
+    const tree = git(root, "write-tree").trim();
+    mkdirSync(path.join(root, ".plumb/stamps"));
+    writeFileSync(path.join(root, `.plumb/stamps/deep-${tree}`), "{}");
+    expect(await claudePreCommit(input)).toEqual({ block: false, reason: "" });
+    expect(runs(root)).toEqual(["lint"]);
+  });
+
+  it.each(["block", "warn", undefined] as const)("handles uncovered entry points with commit mode %s", async (mode) => {
+    const root = projectWithGate({ lint: cmd(COUNT("lint")) }, {
+      "package.json": '{"name":"shop","dependencies":{"next":"*"}}',
+      ".plumb/features.json": '{"features":[]}',
+      ".plumb/config.json": JSON.stringify({ schemaVersion: 1, verify: { uncovered: { commit: mode } } }),
+    });
+    mkdirSync(path.join(root, "app/new"), { recursive: true });
+    writeFileSync(path.join(root, "app/new/route.js"), "export function GET() { return Response.json({}); }");
+    git(root, "add", "app/new/route.js");
+    let stderr = "";
+    const code = await hookCommand(["claude-pre-commit"], { stdout: () => undefined, stderr: (s) => (stderr += s) }, () => JSON.stringify(payload(root, "git commit -m x")));
+    if (mode === "block") {
+      expect(code).toBe(2);
+      expect(stderr).toBe('Plumb: the staged changes add or change entry points no feature covers: entry:http:GET /new. Add each to a feature with /plumb-refine (features.json entryPoints), or set verify.uncovered.commit to "warn" in .plumb/config.json.\n');
+      expect(runs(root)).toEqual([]);
+    } else {
+      expect(code).toBe(0);
+      expect(runs(root)).toEqual(["lint"]);
+    }
+  });
+
+  it("returns the blocking exit code for a scope error, but skips scope for non-commits and empty staged diffs", async () => {
+    const root = project();
+    writeFileSync(path.join(root, ".plumb/features.json"), "{");
+    let stderr = "";
+    const invoke = (command: string): ReturnType<typeof hookCommand> =>
+      hookCommand(["claude-pre-commit"], { stdout: () => undefined, stderr: (s) => (stderr += s) }, () => JSON.stringify(payload(root, command)));
+    expect(await invoke("git status")).toBe(0);
+    expect(await invoke("git commit -m x")).toBe(0);
+    expect(stderr).toBe("");
+
+    git(root, "add", ".plumb/features.json");
+    expect(await invoke("git commit -m x")).toBe(2);
+    expect(stderr).toContain("plumb hook failed: .plumb/features.json is not valid JSON");
   });
 });
 
 describe("deepIgnore", () => {
-  it("skips the deep requirement for ignored files but still requires it when a deep file is staged with them", () => {
+  it("skips the deep requirement for ignored files but still requires it when a deep file is staged with them", async () => {
     const root = projectWithGate({ typecheck: cmd(COUNT("typecheck")) }, {
       "src/orders.css": "1",
       "src/orders.js": "1",
@@ -344,12 +404,12 @@ describe("deepIgnore", () => {
 
     writeFileSync(path.join(root, "src/orders.css"), "2");
     git(root, "add", "src/orders.css");
-    expect(claudePreCommit(payload).block).toBe(false);
+    expect((await claudePreCommit(payload)).block).toBe(false);
     expect(runs(root)).toEqual(["typecheck"]);
 
     writeFileSync(path.join(root, "src/orders.js"), "2");
     git(root, "add", "src/orders.js");
-    expect(claudePreCommit(payload).block).toBe(true);
+    expect((await claudePreCommit(payload)).block).toBe(true);
   });
 });
 

@@ -36,6 +36,32 @@
         "budgetSec": { "type": "integer", "minimum": 1 }
       }
     },
+    "verify": {
+      "description": "Proof rules for live verification runs.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "refute": { "description": "Require an evidence-refuter verdict for every verified sub-feature (default true).", "type": "boolean" },
+        "uncovered": {
+          "description": "What to do with changed entry points no feature covers. Defaults: commit warn, pr block.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "commit": { "enum": ["warn", "block"] },
+            "pr": { "enum": ["warn", "block"] }
+          }
+        },
+        "logErrors": {
+          "description": "Server log lines that fail a run unless a control explains them. JS regex sources.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "patterns": { "description": "Added to the defaults.", "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "ignore": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        }
+      }
+    },
     "review": {
       "description": "v2.",
       "type": "object",

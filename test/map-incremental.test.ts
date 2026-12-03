@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import type { Impact } from "../src/impact/impact.ts";
 import { main } from "../src/main.ts";
 import { buildMap, renderMap } from "../src/map/build.ts";
 import { factsVersions } from "../src/map/serialize.ts";
@@ -17,6 +18,15 @@ const FEATURES = {
 };
 
 let root = "";
+
+const WEB_CALL_REASONS = [
+  "calls component:api (entry:http:DELETE /api/sessions)",
+  "calls component:api (entry:http:GET /api/orders/:id)",
+  "calls component:api (entry:http:GET /api/products)",
+  "calls component:api (entry:http:POST /api/orders)",
+  "calls component:api (entry:http:POST /api/products)",
+  "calls component:api (entry:http:POST /api/sessions)",
+];
 
 async function cli(...argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   let stdout = "";
@@ -43,7 +53,7 @@ interface Step {
   before: RepoMap;
   after: RepoMap;
   changedMapFiles: string[];
-  impact: { changedComponents: string[]; components: Array<{ id: string; reasons: string[] }>; unassignedChangedFiles: string[]; features: Array<{ id: string }> | null };
+  impact: Impact;
 }
 
 /**
@@ -94,9 +104,13 @@ describe("incremental map update and impact on a scripted series of commits", ()
     expect(s.impact.changedComponents).toEqual(["component:api"]);
     expect(s.impact.components).toEqual([
       { id: "component:api", reasons: ["changed"] },
-      { id: "component:web", reasons: ["calls component:api (entry:http:DELETE /api/sessions)", "calls component:api (entry:http:GET /api/orders/:id)", "calls component:api (entry:http:GET /api/products)", "calls component:api (entry:http:POST /api/orders)", "calls component:api (entry:http:POST /api/products)", "calls component:api (entry:http:POST /api/sessions)"] },
+      { id: "component:web", reasons: WEB_CALL_REASONS },
     ]);
-    expect(s.impact.features).toEqual([]);
+    expect(s.impact.features).toEqual([
+      { id: "place-order", tier: "deep", reasons: WEB_CALL_REASONS.map((r) => `component:web ${r}`) },
+      { id: "sign-in", tier: "deep", reasons: WEB_CALL_REASONS.map((r) => `component:web ${r}`) },
+    ]);
+    expect(s.impact.uncoveredEntryPoints).toEqual([]);
   });
 
   it("export change: the package's summary and its importers' summaries go stale; importers are impacted", async () => {
@@ -130,7 +144,25 @@ ordersRouter.get("/api/orders", requireUser, async (_req, res) => {
       ["component:db", ["writes resource:db.Product"]],
       ["component:web", ["writes resource:db.Order", "writes resource:db.Product"]],
     ]);
-    expect(s.impact.features).toEqual([{ id: "place-order", tier: "deep" }]);
+    const reasons = [
+      "component:api writes resource:db.Order",
+      "component:api writes resource:db.Product",
+      ...WEB_CALL_REASONS.map((r) => `component:web ${r}`),
+      "component:web writes resource:db.Order",
+      "component:web writes resource:db.Product",
+    ];
+    expect(s.impact.features).toEqual([
+      { id: "place-order", tier: "deep", reasons: [...reasons, "paths: apps/api/src/routes/orders.ts"] },
+      { id: "sign-in", tier: "deep", reasons },
+    ]);
+    expect(s.impact.uncoveredEntryPoints).toEqual([
+      { id: "entry:http:GET /api/orders", kind: "http", location: { file: "apps/api/src/routes/orders.ts", line: 75 } },
+      { id: "entry:http:GET /api/orders/:id", kind: "http", location: { file: "apps/api/src/routes/orders.ts", line: 60 } },
+    ]);
+    const text = await cli("impact", "HEAD~1");
+    expect(text.code).toBe(0);
+    expect(text.stdout).toMatch(/place-order \(deep\).*paths: apps\/api\/src\/routes\/orders\.ts/);
+    expect(text.stdout).toContain("uncovered entry points:\n    entry:http:GET /api/orders  apps/api/src/routes/orders.ts:75");
   });
 
   it("new table writer: the writer's summary goes stale; every other writer of that table is impacted", async () => {

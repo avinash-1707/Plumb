@@ -2,7 +2,7 @@ import type { FeatureIndex } from "../features.ts";
 import { matchesAny } from "../glob.ts";
 import { assignFiles } from "../map/assign.ts";
 import { compareStrings } from "../map/serialize.ts";
-import type { NodeId, RepoMap } from "../map/types.ts";
+import type { EntryKind, Loc, NodeId, RepoMap } from "../map/types.ts";
 
 export interface ImpactedComponent {
   id: NodeId;
@@ -17,8 +17,20 @@ export interface Impact {
   components: ImpactedComponent[];
   /** Resources the diff reads, writes, or redefines. */
   touchedResources: NodeId[];
-  /** Features whose paths match a changed file; null when .plumb/features.json doesn't exist yet. */
-  features: Array<{ id: string; tier: "fast-only" | "deep" }> | null;
+  /**
+   * Features the change touches (doc 13, P4): a changed file matches their paths, or one of their components is in
+   * the impact set for a reason other than its own change. Null when .plumb/features.json doesn't exist yet.
+   */
+  features: TouchedFeature[] | null;
+  /** Non-main entry points defined in a changed file that no feature lists. Empty without features.json. */
+  uncoveredEntryPoints: Array<{ id: NodeId; kind: EntryKind; location: Loc }>;
+}
+
+export interface TouchedFeature {
+  id: string;
+  tier: "fast-only" | "deep";
+  /** Why it is touched, e.g. "paths: apps/api/src/orders.ts" or "component:api imports component:db". */
+  reasons: string[];
 }
 
 /**
@@ -80,6 +92,35 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
     for (const e of c.edges) if (e.kind === "writes" && touched.has(e.to)) add(c.id, `writes ${e.to}`);
   }
 
+  // A component's own change is scoped by path globs (finer); a component pulled in by what it depends on can break
+  // any feature built on it, so every feature listing it is touched.
+  const touchedFeatures: TouchedFeature[] | null =
+    features === null
+      ? null
+      : features.features
+          .map((f) => {
+            const why: string[] = [];
+            const file = changedFiles.find((c) => matchesAny(c, f.paths));
+            if (file !== undefined) why.push(`paths: ${file}`);
+            for (const component of f.components) {
+              for (const r of reasons.get(component) ?? []) if (r !== "changed") why.push(`${component} ${r}`);
+            }
+            return { id: f.id, tier: f.tier, reasons: why.sort(compareStrings) };
+          })
+          .filter((f) => f.reasons.length > 0)
+          .sort((a, b) => compareStrings(a.id, b.id));
+
+  const covered = new Set((features?.features ?? []).flatMap((f) => f.entryPoints));
+  const uncoveredEntryPoints =
+    features === null
+      ? []
+      : map.components
+          .flatMap((c) => c.entryPoints)
+          .filter((e) => e.kind !== "main" && changed.has(e.location.file) && !covered.has(e.id))
+          .filter((e, i, all) => all.findIndex((x) => x.id === e.id) === i)
+          .map((e) => ({ id: e.id, kind: e.kind, location: e.location }))
+          .sort((a, b) => compareStrings(a.id, b.id));
+
   return {
     changedFiles: [...changedFiles].sort(compareStrings),
     unassignedChangedFiles: unassigned.sort(compareStrings),
@@ -88,12 +129,7 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
       .map(([id, rs]) => ({ id, reasons: [...rs].sort(compareStrings) }))
       .sort((a, b) => compareStrings(a.id, b.id)),
     touchedResources: [...touched].sort(compareStrings),
-    features:
-      features === null
-        ? null
-        : features.features
-            .filter((f) => changedFiles.some((file) => matchesAny(file, f.paths)))
-            .map((f) => ({ id: f.id, tier: f.tier }))
-            .sort((a, b) => compareStrings(a.id, b.id)),
+    features: touchedFeatures,
+    uncoveredEntryPoints,
   };
 }

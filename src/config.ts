@@ -10,6 +10,12 @@ export interface Config {
   deepIgnore?: string[];
   gate?: { smoke?: boolean; budgetSec?: number };
   sessionDigest?: boolean;
+  /** Proof rules for live verification runs (doc 13). */
+  verify?: {
+    refute?: boolean;
+    uncovered?: { commit?: "warn" | "block"; pr?: "warn" | "block" };
+    logErrors?: { patterns?: string[]; ignore?: string[] };
+  };
   review?: {
     concerns?: Array<"architecture" | "resilience" | "concurrency" | "resources">;
     blockAt?: "critical" | "high" | "medium";
