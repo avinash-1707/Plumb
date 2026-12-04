@@ -36,6 +36,12 @@ describe("schemas", () => {
     expect(validate(name, fixture(name))).toEqual({ ok: true });
   });
 
+  it("names the allowed values when an enum doesn't match", () => {
+    const doc = { ...(fixture("verify-expect") as Record<string, Json>), intentSource: "commit" };
+    const result = validate("verify-expect", doc);
+    expect(result.ok ? [] : result.issues).toContainEqual({ path: "/intentSource", message: 'must be equal to one of the allowed values: "commit-message", "task", "pr", "issue", "recipe"' });
+  });
+
   it("rejects an edge without evidence", () => {
     expect(issuesWith("map/component", ["edges", 0, "evidence"], [])).toContain("/edges/0/evidence");
   });
