@@ -106,8 +106,12 @@ describe("incremental map update and impact on a scripted series of commits", ()
       { id: "component:api", reasons: ["changed"] },
       { id: "component:web", reasons: WEB_CALL_REASONS },
     ]);
-    // A caller of a changed component isn't enough to touch a feature: only paths, entry points, imports, or schema.
-    expect(s.impact.features).toEqual([]);
+    // pricing.ts is in no feature's paths, so its blast radius is unknown: every feature of its component is touched.
+    const unclaimed = "component:api changed in apps/api/src/pricing.ts, which no feature's paths cover";
+    expect(s.impact.features).toEqual([
+      { id: "place-order", tier: "deep", reasons: [unclaimed] },
+      { id: "sign-in", tier: "deep", reasons: [unclaimed] },
+    ]);
     expect(s.impact.uncoveredEntryPoints).toEqual([]);
   });
 

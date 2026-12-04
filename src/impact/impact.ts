@@ -18,8 +18,9 @@ export interface Impact {
   /** Resources the diff reads, writes, or redefines. */
   touchedResources: NodeId[];
   /**
-   * Features the change touches (doc 13, P4): a changed file matches their paths, or one of their components is in
-   * the impact set for a reason other than its own change. Null when .plumb/features.json doesn't exist yet.
+   * Features the change touches: a changed file matches their paths, one of their entry points is defined in a changed
+   * file, one of their components imports a changed component or uses a redefined resource, or one of their components
+   * has a changed file no feature's paths cover. Null when .plumb/features.json doesn't exist yet.
    */
   features: TouchedFeature[] | null;
   /** Non-main entry points defined in a changed file that no feature lists. Empty without features.json. */
@@ -92,11 +93,20 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
     for (const e of c.edges) if (e.kind === "writes" && touched.has(e.to)) add(c.id, `writes ${e.to}`);
   }
 
-  // Feature scope uses only signals that are precise at feature level. Component-level `calls` and shared-resource
-  // `writes` are left out: in a two-component app the UI calls every API route and both sides write the same tables,
-  // so they touched every feature on any change. A call into changed code is caught exactly by the entry-point rule.
+  // Component-level `calls` and shared-resource `writes` don't widen feature scope: in a two-component app the UI calls
+  // every API route and both sides write the same tables, so they touched every feature on any change. What they
+  // guarded against, a feature's code calling changed code inside its own component, the map can't see at file level
+  // (imports are component edges). So a changed file that no feature's paths claim has an unknown blast radius and
+  // touches every feature of its component; a file a feature claims is scoped by that claim.
+  // SIMPLIFIED: component granularity for unclaimed files; a file-level import graph would scope them exactly.
   const entryFile = new Map<NodeId, string>();
   for (const c of map.components) for (const e of c.entryPoints) if (changed.has(e.location.file)) entryFile.set(e.id, e.location.file);
+  const allPaths = (features?.features ?? []).flatMap((f) => f.paths);
+  const unclaimed = new Map<NodeId, string>();
+  for (const [component, files] of byComponent) {
+    const file = files.filter((f) => !matchesAny(f, allPaths)).sort(compareStrings)[0];
+    if (file !== undefined) unclaimed.set(component, file);
+  }
   const redefined = map.resources.resources.filter((r) => r.definedAt !== null && changed.has(r.definedAt.file)).map((r) => r.id);
   const touchedFeatures: TouchedFeature[] | null =
     features === null
@@ -112,6 +122,8 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
             }
             for (const component of f.components) {
               for (const r of reasons.get(component) ?? []) if (r.startsWith("imports ")) why.push(`${component} ${r}`);
+              const loose = unclaimed.get(component);
+              if (loose !== undefined) why.push(`${component} changed in ${loose}, which no feature's paths cover`);
               const edges = map.components.find((c) => c.id === component)?.edges ?? [];
               for (const resource of redefined) {
                 if (edges.some((e) => (e.kind === "reads" || e.kind === "writes") && e.to === resource)) why.push(`${component} uses ${resource}, whose definition changed`);

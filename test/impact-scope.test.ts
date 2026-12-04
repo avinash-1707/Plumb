@@ -37,11 +37,19 @@ const orders: Feature = {
 };
 
 describe("map-based feature scope", () => {
-  it("touches a feature by its paths, but not by an unrelated change in its own component", () => {
+  it("touches a feature by its paths, and by a change in its component that no feature claims", () => {
     expect(computeImpact(map, ["api/orders.ts"], { features: [orders] }).features).toEqual([
       { id: "orders", tier: "deep", reasons: ["paths: api/orders.ts"] },
     ]);
-    expect(computeImpact(map, ["api/internal.ts"], { features: [orders] }).features).toEqual([]);
+    // Unclaimed: the map can't tell whether orders.ts calls it, so the component's features are touched.
+    expect(computeImpact(map, ["api/internal.ts"], { features: [orders] }).features).toEqual([
+      { id: "orders", tier: "deep", reasons: ["component:api changed in api/internal.ts, which no feature's paths cover"] },
+    ]);
+    // Claimed by another feature: scoped by that claim, so an unrelated feature of the same component stays out.
+    const internal: Feature = { ...orders, id: "internal", paths: ["api/internal.ts"] };
+    expect(computeImpact(map, ["api/internal.ts"], { features: [orders, internal] }).features).toEqual([
+      { id: "internal", tier: "deep", reasons: ["paths: api/internal.ts"] },
+    ]);
   });
 
   it("touches a feature when its component imports a changed component", () => {
@@ -52,7 +60,8 @@ describe("map-based feature scope", () => {
 
   it("touches a feature whose entry point is defined in a changed file", () => {
     const routed = { ...orders, paths: [], entryPoints: ["entry:http:GET /new"] };
-    expect(computeImpact(map, ["api/new.ts"], { features: [routed] }).features).toEqual([
+    const claimsNew: Feature = { ...orders, id: "zz-new", tier: "fast-only", paths: ["api/new.ts"], components: [] };
+    expect(computeImpact(map, ["api/new.ts"], { features: [routed, claimsNew] }).features?.filter((f) => f.id === "orders")).toEqual([
       { id: "orders", tier: "deep", reasons: ["entry entry:http:GET /new changed (api/new.ts)"] },
     ]);
   });
