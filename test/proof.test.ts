@@ -159,6 +159,12 @@ describe("locked proof", () => {
     expect(e.check(settings)).toHaveLength(21);
     expect(e.check(settings).at(-1)).toBe("7 more unexplained log errors");
   });
+
+  it("doesn't count Next.js's list of disabled experiments as an error", () => {
+    const e = evidence();
+    e.put(runId, "logs/run-api.log", "- Experiments (use with caution):\n  ⨯ agentUpgrade\n ⨯ Error: boom");
+    expect(scanLogErrors(e.root, runId, { schemaVersion: 1 }).map((m) => m.at)).toEqual(["logs/run-api.log:3"]);
+  });
 });
 
 describe("CLI-evaluated checks", () => {

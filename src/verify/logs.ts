@@ -9,7 +9,8 @@ const DEFAULT_PATTERNS = [
   /\buncaughtException\b/,
   /^\s*(?:Uncaught\s+)?[A-Z]\w*Error\b[:\s]/,
   /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+\s+5\d\d\b/,
-  /^\s*⨯\s/,
+  // Next.js error lines, but not its startup list of disabled experiments ("  ⨯ agentUpgrade": one bare identifier).
+  /^\s*⨯\s+(?![A-Za-z][\w-]*\s*$)/,
 ];
 
 function patterns(sources: string[], setting: string): RegExp[] {
