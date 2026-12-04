@@ -104,7 +104,7 @@ describe("plumb pr proof", () => {
     expect(plan.stdout).toContain("uncovered\n    entry:http:GET /refunds (http, app.js:4)");
     expect(plan.stdout).toContain(`/plumb-pr --differential: after cleaning up the head run, launch the base with plumb verify --launch --ref ${f.mergeBase} --expect <same file>`);
     const json = await f.pr("--json");
-    expect(JSON.parse(json.stdout)).toMatchObject({ mergeBase: f.mergeBase, drive: [{ id: "orders", reasons: ["paths: app.js"] }] });
+    expect(JSON.parse(json.stdout)).toMatchObject({ mergeBase: f.mergeBase, drive: [{ id: "orders", reasons: ["entry entry:http:POST /orders changed (app.js)", "paths: app.js"] }] });
   });
 
   it("passes with locked proof and writes the intent, checks table, refuter verdicts, and log explanation", async () => {

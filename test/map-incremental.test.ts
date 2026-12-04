@@ -106,10 +106,8 @@ describe("incremental map update and impact on a scripted series of commits", ()
       { id: "component:api", reasons: ["changed"] },
       { id: "component:web", reasons: WEB_CALL_REASONS },
     ]);
-    expect(s.impact.features).toEqual([
-      { id: "place-order", tier: "deep", reasons: WEB_CALL_REASONS.map((r) => `component:web ${r}`) },
-      { id: "sign-in", tier: "deep", reasons: WEB_CALL_REASONS.map((r) => `component:web ${r}`) },
-    ]);
+    // A caller of a changed component isn't enough to touch a feature: only paths, entry points, imports, or schema.
+    expect(s.impact.features).toEqual([]);
     expect(s.impact.uncoveredEntryPoints).toEqual([]);
   });
 
@@ -144,16 +142,8 @@ ordersRouter.get("/api/orders", requireUser, async (_req, res) => {
       ["component:db", ["writes resource:db.Product"]],
       ["component:web", ["writes resource:db.Order", "writes resource:db.Product"]],
     ]);
-    const reasons = [
-      "component:api writes resource:db.Order",
-      "component:api writes resource:db.Product",
-      ...WEB_CALL_REASONS.map((r) => `component:web ${r}`),
-      "component:web writes resource:db.Order",
-      "component:web writes resource:db.Product",
-    ];
     expect(s.impact.features).toEqual([
-      { id: "place-order", tier: "deep", reasons: [...reasons, "paths: apps/api/src/routes/orders.ts"] },
-      { id: "sign-in", tier: "deep", reasons },
+      { id: "place-order", tier: "deep", reasons: ["entry entry:http:POST /api/orders changed (apps/api/src/routes/orders.ts)", "paths: apps/api/src/routes/orders.ts"] },
     ]);
     expect(s.impact.uncoveredEntryPoints).toEqual([
       { id: "entry:http:GET /api/orders", kind: "http", location: { file: "apps/api/src/routes/orders.ts", line: 75 } },

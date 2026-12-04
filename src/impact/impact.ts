@@ -92,8 +92,12 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
     for (const e of c.edges) if (e.kind === "writes" && touched.has(e.to)) add(c.id, `writes ${e.to}`);
   }
 
-  // A component's own change is scoped by path globs (finer); a component pulled in by what it depends on can break
-  // any feature built on it, so every feature listing it is touched.
+  // Feature scope uses only signals that are precise at feature level. Component-level `calls` and shared-resource
+  // `writes` are left out: in a two-component app the UI calls every API route and both sides write the same tables,
+  // so they touched every feature on any change. A call into changed code is caught exactly by the entry-point rule.
+  const entryFile = new Map<NodeId, string>();
+  for (const c of map.components) for (const e of c.entryPoints) if (changed.has(e.location.file)) entryFile.set(e.id, e.location.file);
+  const redefined = map.resources.resources.filter((r) => r.definedAt !== null && changed.has(r.definedAt.file)).map((r) => r.id);
   const touchedFeatures: TouchedFeature[] | null =
     features === null
       ? null
@@ -102,10 +106,18 @@ export function computeImpact(map: RepoMap, changedFiles: readonly string[], fea
             const why: string[] = [];
             const file = changedFiles.find((c) => matchesAny(c, f.paths));
             if (file !== undefined) why.push(`paths: ${file}`);
-            for (const component of f.components) {
-              for (const r of reasons.get(component) ?? []) if (r !== "changed") why.push(`${component} ${r}`);
+            for (const id of f.entryPoints) {
+              const at = entryFile.get(id);
+              if (at !== undefined) why.push(`entry ${id} changed (${at})`);
             }
-            return { id: f.id, tier: f.tier, reasons: why.sort(compareStrings) };
+            for (const component of f.components) {
+              for (const r of reasons.get(component) ?? []) if (r.startsWith("imports ")) why.push(`${component} ${r}`);
+              const edges = map.components.find((c) => c.id === component)?.edges ?? [];
+              for (const resource of redefined) {
+                if (edges.some((e) => (e.kind === "reads" || e.kind === "writes") && e.to === resource)) why.push(`${component} uses ${resource}, whose definition changed`);
+              }
+            }
+            return { id: f.id, tier: f.tier, reasons: [...new Set(why)].sort(compareStrings) };
           })
           .filter((f) => f.reasons.length > 0)
           .sort((a, b) => compareStrings(a.id, b.id));
