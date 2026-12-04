@@ -10,7 +10,7 @@ export interface Config {
   deepIgnore?: string[];
   gate?: { smoke?: boolean; budgetSec?: number };
   sessionDigest?: boolean;
-  /** Proof rules for live verification runs (doc 13). */
+  /** Proof rules for live verification runs. */
   verify?: {
     refute?: boolean;
     uncovered?: { commit?: "warn" | "block"; pr?: "warn" | "block" };
