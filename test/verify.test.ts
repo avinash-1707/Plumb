@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { writeTree } from "../src/git.ts";
@@ -118,20 +119,25 @@ describe("launch, doctor, cleanup", () => {
   it("locks --expect, drives the detached --ref with its setup and ignored env, and keeps evidence after cleanup", async () => {
     const server = `
 const fs = require("node:fs");
+let leak = "none";
+try { leak = require("leak"); } catch {}
 require("node:http").createServer((_req, res) => res.end(
-  "base:" + fs.readFileSync("ready.txt", "utf8") + ":" + fs.readFileSync(".env.local", "utf8") + ":" + fs.existsSync(".env.untracked")
+  "base:" + fs.readFileSync("ready.txt", "utf8") + ":" + fs.readFileSync(".env.local", "utf8") + ":" + fs.existsSync(".env.untracked") + ":" + leak
 )).listen(Number(process.env.PORT), "127.0.0.1");`;
     const profile = profileWith({
       install: { ...cmd("node -e \"require('node:fs').writeFileSync('install.txt', 'installed')\""), cwd: "apps/api" },
       build: { ...cmd("node -e \"require('node:fs').copyFileSync('install.txt', 'ready.txt')\""), cwd: "apps/api" },
       run: [{ name: "api", start: { ...cmd("node server.cjs"), cwd: "apps/api" }, ready: { kind: "http", url: "http://127.0.0.1:4000/", expectStatus: 200 }, stop: "signal", port: 4000, portEnv: "PORT" }],
     });
-    const root = makeProject({ "package.json": "{}", "apps/api/server.cjs": server, ".gitignore": "apps/api/.env.local\n", ".plumb/profile.json": JSON.stringify(profile) });
+    const root = makeProject({ "package.json": "{}", "apps/api/server.cjs": server, ".gitignore": "apps/api/.env.local\nnode_modules/\n", ".plumb/profile.json": JSON.stringify(profile) });
     const baseTree = writeTree(root);
     const baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
     commit(root, { "apps/api/server.cjs": server.replace("base:", "head:") }, "new behavior");
     writeFileSync(path.join(root, "apps/api/.env.local"), "copied");
     writeFileSync(path.join(root, "apps/api/.env.untracked"), "not ignored");
+    // Installed only in the head checkout: the base app must not resolve it by climbing out of its worktree.
+    mkdirSync(path.join(root, "node_modules/leak"), { recursive: true });
+    writeFileSync(path.join(root, "node_modules/leak/index.js"), 'module.exports = "leaked";');
     const draft = '{"schemaVersion":1,"intent":"Confirm the base response","intentSource":"task","features":[]}\n';
     writeFileSync(path.join(root, "draft.json"), draft);
     const result = await run(["verify", "--launch", "--expect", "draft.json", "--ref", "HEAD~1", "--cwd", root, "--json"]);
@@ -139,12 +145,12 @@ require("node:http").createServer((_req, res) => res.end(
     const launched = JSON.parse(result.stdout) as { runId: string; evidenceDir: string; targets: Array<{ url: string }> };
     const dir = path.join(root, launched.evidenceDir);
     const state = loadState(root, launched.runId);
-    const worktree = path.join(root, ".plumb/cache/worktrees", launched.runId);
+    const worktree = path.join(tmpdir(), "plumb-worktrees", `${createHash("sha256").update(realpathSync(root)).digest("hex").slice(0, 12)}-${launched.runId}`);
     try {
-      expect(state).toMatchObject({ launched: true, ref: "HEAD~1", commit: baseCommit, tree: baseTree, worktree: path.relative(root, worktree), expect: { sha256: createHash("sha256").update(draft).digest("hex") } });
+      expect(state).toMatchObject({ launched: true, ref: "HEAD~1", commit: baseCommit, tree: baseTree, worktree, expect: { sha256: createHash("sha256").update(draft).digest("hex") } });
       expect(state.expect?.lockedAt).toBe(state.startedAt);
       expect(existsSync(path.join(worktree, ".git"))).toBe(true);
-      expect(await (await fetch(launched.targets[0]?.url ?? "")).text()).toBe("base:installed:copied:false");
+      expect(await (await fetch(launched.targets[0]?.url ?? "")).text()).toBe("base:installed:copied:false:none");
       expect(existsSync(path.join(root, "apps/api/install.txt"))).toBe(false);
       expect(existsSync(path.join(dir, "logs/install.log"))).toBe(true);
       expect(existsSync(path.join(dir, "logs/build.log"))).toBe(true);
@@ -165,7 +171,7 @@ require("node:http").createServer((_req, res) => res.end(
     expect(result.code).toBe(1);
     expect(result.stdout).toContain("must have required property 'intent'");
     expect(existsSync(path.join(root, ".plumb/evidence"))).toBe(false);
-    expect(existsSync(path.join(root, ".plumb/cache/worktrees"))).toBe(false);
+    expect(execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: root, encoding: "utf8" }).match(/^worktree /gm)).toHaveLength(1);
   });
 
   it("removes a detached worktree if setup fails, but keeps its installation log", async () => {
@@ -177,7 +183,8 @@ require("node:http").createServer((_req, res) => res.end(
     expect(state.cleanedUpAt).not.toBeNull();
     expect(state.launched).toBe(false);
     expect(state.expect).toBeNull();
-    expect(existsSync(path.join(root, ".plumb/cache/worktrees", result.runId))).toBe(false);
+    expect(state.worktree).toMatch(new RegExp(`plumb-worktrees/[0-9a-f]{12}-${result.runId}$`));
+    expect(existsSync(state.worktree ?? "")).toBe(false);
     expect(readFileSync(path.join(root, result.evidenceDir, "logs/install.log"), "utf8")).toContain("setup failed");
   });
 

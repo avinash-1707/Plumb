@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { CouldNotCompleteError, UsageError } from "../errors.ts";
 import { writeTree } from "../git.ts";
@@ -164,16 +166,21 @@ function worktreeGit(root: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-function worktreePath(runId: string): string {
+/**
+ * Outside the repository on purpose: inside the head checkout, Node's module resolution from the base app would climb
+ * into the head's node_modules and run the base against the head's dependencies and workspace links.
+ */
+function worktreePath(root: string, runId: string): string {
   runDir(runId);
-  return `.plumb/cache/worktrees/${runId}`;
+  const key = createHash("sha256").update(realpathSync(root)).digest("hex").slice(0, 12);
+  return path.join(tmpdir(), "plumb-worktrees", `${key}-${runId}`);
 }
 
 function launchRoot(root: string, state: RunState): string {
   if (state.worktree === undefined) return root;
-  if (state.worktree !== worktreePath(state.runId)) throw new CouldNotCompleteError(`invalid worktree path in run ${state.runId}`);
+  if (state.worktree !== worktreePath(root, state.runId)) throw new CouldNotCompleteError(`invalid worktree path in run ${state.runId}`);
   // A Plumb root may be a package directory within the repository checked out by Git.
-  return path.join(root, state.worktree, worktreeGit(root, "rev-parse", "--show-prefix"));
+  return path.join(state.worktree, worktreeGit(root, "rev-parse", "--show-prefix"));
 }
 
 function copyIgnoredEnv(root: string, checkout: string, appRoot: string, cwds: readonly string[]): void {
@@ -243,7 +250,7 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
   const state: RunState = {
     schemaVersion: 1, runId: id, startedAt, tree, envOverrides, targets: [], services: [], serviceLogs: [], cleanedUpAt: null, teardown: [], launched: false,
     expect: locked === null ? null : { sha256: locked.sha256, lockedAt: startedAt },
-    ...(commit === undefined ? {} : { ref: options.ref ?? commit, commit, worktree: worktreePath(id) }),
+    ...(commit === undefined ? {} : { ref: options.ref ?? commit, commit, worktree: worktreePath(root, id) }),
   };
   // Ports first, so envFor sees them; the state is saved before anything starts and after every change, so a launch
   // killed midway still leaves cleanup a record of what to stop.
@@ -286,7 +293,7 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
   try {
     const appRoot = launchRoot(root, state);
     if (state.worktree !== undefined) {
-      const checkout = path.join(root, state.worktree);
+      const checkout = state.worktree;
       mkdirSync(path.dirname(checkout), { recursive: true });
       worktreeGit(root, "worktree", "add", "--detach", checkout, state.commit ?? "");
       copyIgnoredEnv(root, checkout, appRoot, [
@@ -408,7 +415,7 @@ async function teardownRun(root: string, profile: Profile, local: LocalConfig, s
   state.services = stillRunning;
   if (!failed && state.worktree !== undefined) {
     try {
-      const checkout = path.join(root, state.worktree);
+      const checkout = state.worktree;
       if (existsSync(checkout)) worktreeGit(root, "worktree", "remove", "--force", checkout);
       worktreeGit(root, "worktree", "prune");
       lines.push(`removed worktree ${state.worktree}`);
