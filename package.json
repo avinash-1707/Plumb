@@ -1,6 +1,6 @@
 {
   "name": "@plumb-cli/plumb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Maps your codebase, proves changes work in the running app, and gates every commit.",
   "license": "MIT",
   "author": {

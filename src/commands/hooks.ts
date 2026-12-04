@@ -55,11 +55,11 @@ export const HOOK_USAGE = `Usage:
  * Hook entry points. Claude Code treats exit 2 as "block, show stderr" and any other non-zero exit as a
  * non-blocking error, so every failure here is mapped deliberately: a crash blocks, with the bypass named.
  */
-export function hookCommand(argv: readonly string[], io: Io, readStdin: () => string = () => readFileSync(0, "utf8")): Promise<ExitCode> {
+export async function hookCommand(argv: readonly string[], io: Io, readStdin: () => string = () => readFileSync(0, "utf8")): Promise<ExitCode> {
   const [name, extra] = argv;
   if (name === "--help" || name === "-h") {
     io.stdout(HOOK_USAGE);
-    return Promise.resolve(ExitCode.Ok);
+    return ExitCode.Ok;
   }
   if (name === "claude-session-start" && extra === undefined) {
     try {
@@ -70,15 +70,15 @@ export function hookCommand(argv: readonly string[], io: Io, readStdin: () => st
       // Session start must not fail on a broken map; the agent is told instead, so it doesn't trust a stale picture.
       io.stdout(`Plumb couldn't read this repo's map (${err instanceof Error ? err.message : String(err)}); run plumb map.\n`);
     }
-    return Promise.resolve(ExitCode.Ok);
+    return ExitCode.Ok;
   }
   if (name !== "claude-pre-commit" || extra !== undefined) throw new UsageError(name === undefined ? "hook needs a name: claude-pre-commit or claude-session-start" : `unknown hook "${name}"`);
   try {
-    const decision = claudePreCommit(JSON.parse(readStdin()) as unknown);
-    if (!decision.block) return Promise.resolve(ExitCode.Ok);
+    const decision = await claudePreCommit(JSON.parse(readStdin()) as unknown);
+    if (!decision.block) return ExitCode.Ok;
     io.stderr(`${decision.reason}\n`);
   } catch (err) {
     io.stderr(`plumb hook failed: ${err instanceof Error ? err.message : String(err)}\nTo commit without the Plumb gate, prefix the command with PLUMB_SKIP=1 (it is logged).\n`);
   }
-  return Promise.resolve(ExitCode.CouldNotComplete);
+  return ExitCode.CouldNotComplete;
 }

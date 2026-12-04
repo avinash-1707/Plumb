@@ -11,6 +11,8 @@ import { isAnswered, loadLocal, setUnknown } from "../src/profile/local.ts";
 import { selectStrategy } from "../src/profile/strategy.ts";
 import type { Profile } from "../src/profile/types.ts";
 import { checkProfile, lockfileIssue } from "../src/profile/validate.ts";
+import { waitReady } from "../src/profile/runner.ts";
+import { startService } from "../src/profile/services.ts";
 import { verifyProfile } from "../src/profile/verify.ts";
 import { makeProject } from "./helpers/project.ts";
 
@@ -392,4 +394,27 @@ http.createServer((req, res) => { res.statusCode = req.url === "/health" ? 200 :
     const result = await verifyProfile(root, profile, { env: {}, services: {}, notes: [] }, { bootOnly: true });
     expect(result.ok).toBe(true);
   }, 15_000);
+});
+
+describe("interrupted readiness waits", () => {
+  it("ends a readiness poll as soon as the signal aborts, not at its timeout", async () => {
+    const port = await freePort();
+    const interrupt = new AbortController();
+    setTimeout(() => { interrupt.abort(); }, 100);
+    const started = Date.now();
+    expect(await waitReady({ kind: "port", port }, null, 60, interrupt.signal)).toEqual({ ok: false, reason: "launch interrupted" });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("passes the signal from startService into its readiness wait", async () => {
+    const root = makeProject({ "package.json": "{}" });
+    const port = await freePort();
+    const interrupt = new AbortController();
+    setTimeout(() => { interrupt.abort(); }, 100);
+    const started = Date.now();
+    const result = await startService(root, { name: "db", source: "local", start: { cmd: "true", cwd: ".", timeoutSec: 60 }, stop: null, ready: { kind: "port", port } }, { env: {}, services: {}, notes: [] }, process.env,
+      { abs: path.join(root, "service.log"), rel: "service.log" }, (t) => t, { onStart: () => undefined, onRegister: () => undefined, signal: interrupt.signal });
+    expect(result).toMatchObject({ status: "failed", detail: "launch interrupted" });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });

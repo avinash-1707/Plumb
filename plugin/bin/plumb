@@ -24,4 +24,4 @@ for dir in $PATH; do
   exec "$dir/plumb" "$@"
 done
 IFS=$old_ifs
-exec npx -y @plumb-cli/plumb@0.1.0 "$@"
+exec npx -y @plumb-cli/plumb@0.2.0 "$@"

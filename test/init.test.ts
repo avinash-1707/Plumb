@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -131,15 +132,35 @@ describe("plumb pr", () => {
     const dir = path.join(root, ".plumb/evidence/run-pr");
     mkdirSync(path.join(dir, "orders"), { recursive: true });
     writeFileSync(path.join(dir, "orders/response.txt"), "HTTP/1.1 200");
+    writeFileSync(path.join(dir, "orders/reject.txt"), "HTTP/1.1 400 invalid order");
     writeFileSync(path.join(dir, "report.md"), "# run\n");
-    writeFileSync(path.join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId: "run-pr", tree, cleanedUpAt: "2026-10-19T00:00:00Z" }));
-    writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId: "run-pr", tree, features: [{ id: "orders", subFeatures: [{ id: "place", status: "verified", entryPoint: "POST /orders", artifacts: ["orders/response.txt"], observed: "200" }] }] }));
+    const expectations = JSON.stringify({
+      schemaVersion: 1, intent: "Accept valid orders and reject invalid orders.", intentSource: "pr", features: [{
+        id: "orders", subFeatures: [
+          { id: "place", checks: [{ kind: "text", artifact: "orders/response.txt", contains: "HTTP/1.1 200" }] },
+          { id: "reject", control: true, checks: [{ kind: "text", artifact: "orders/reject.txt", contains: "HTTP/1.1 400" }] },
+        ],
+      }],
+    });
+    writeFileSync(path.join(dir, "expect.json"), expectations);
+    writeFileSync(path.join(dir, "refute.json"), JSON.stringify({
+      schemaVersion: 1, runId: "run-pr", reviewer: "evidence-refuter", verdicts: [
+        { feature: "orders", subFeature: "place", verdict: "confirmed", reason: "The valid order succeeded." },
+        { feature: "orders", subFeature: "reject", verdict: "confirmed", reason: "The invalid order was rejected." },
+      ],
+    }));
+    writeFileSync(path.join(dir, "run.json"), JSON.stringify({
+      schemaVersion: 1, runId: "run-pr", tree, cleanedUpAt: "2026-10-19T00:00:00Z", targets: [],
+      expect: { sha256: createHash("sha256").update(expectations).digest("hex"), lockedAt: "2026-10-19T00:00:00Z" },
+    }));
+    const control = { id: "reject", status: "verified", entryPoint: "POST /orders", artifacts: ["orders/reject.txt"], observed: "400" };
+    writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId: "run-pr", tree, features: [{ id: "orders", subFeatures: [{ id: "place", status: "verified", entryPoint: "POST /orders", artifacts: ["orders/response.txt"], observed: "200" }, control] }] }));
     const verified = await run(["pr", "main", "--run", "run-pr", "--cwd", root]);
     expect(verified.stdout).toContain("✓ PR verified: orders");
     expect(verified.code).toBe(0);
     expect(readFileSync(path.join(dir, "pr-report.md"), "utf8")).toContain("- `place` **verified** via POST /orders: 200 [`orders/response.txt`]");
 
-    writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId: "run-pr", tree, features: [{ id: "orders", subFeatures: [{ id: "place", status: "failed", entryPoint: "POST /orders", artifacts: ["orders/response.txt"], observed: "500" }] }] }));
+    writeFileSync(path.join(dir, "report.json"), JSON.stringify({ schemaVersion: 1, runId: "run-pr", tree, features: [{ id: "orders", subFeatures: [{ id: "place", status: "failed", entryPoint: "POST /orders", artifacts: ["orders/response.txt"], observed: "500" }, control] }] }));
     const failed = await run(["pr", "main", "--run", "run-pr", "--cwd", root]);
     expect(failed.code).toBe(1);
     expect(failed.stdout).toContain("orders/place failed: 500");

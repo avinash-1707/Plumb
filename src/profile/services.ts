@@ -27,6 +27,8 @@ export interface ServiceHooks {
   onStart: (proc: StartedProcess) => void;
   /** Called before the start command runs, so a start that fails halfway is still stopped. */
   onRegister: (service: StartedService) => void;
+  /** Aborted on Ctrl-C, so a readiness wait ends at once instead of at its timeout. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -62,7 +64,7 @@ export async function startService(
   const base = { step, command: shown, cwd: start.cwd, log: log.rel, durationMs: outcome.durationMs };
   if (!outcome.ok) return { ...base, status: "failed", detail: redact(outcome.reason ?? "failed"), tail: outcome.tail.map(redact) };
   if (service.ready !== null) {
-    const ready = await waitReady(service.ready, null, start.timeoutSec);
+    const ready = await waitReady(service.ready, null, start.timeoutSec, hooks.signal);
     if (!ready.ok) return { ...base, status: "failed", detail: ready.reason ?? "never became ready", tail: outcome.tail.map(redact) };
   }
   return { ...base, status: "passed" };

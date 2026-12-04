@@ -29,8 +29,13 @@ function renderFull(source: string, impact: Impact): string {
   lines.push(
     impact.features === null
       ? "  features: unknown (.plumb/features.json not generated yet)"
-      : `  features: ${impact.features.map((f) => `${f.id} (${f.tier})`).join(", ") || "none"}`,
+      : impact.features.length === 0 ? "  features: none" : "  features:",
   );
+  for (const f of impact.features ?? []) lines.push(`    ${f.id} (${f.tier})  ${f.reasons.join("; ")}`);
+  if (impact.uncoveredEntryPoints.length > 0) {
+    lines.push("  uncovered entry points:");
+    for (const e of impact.uncoveredEntryPoints) lines.push(`    ${e.id}  ${e.location.file}:${String(e.location.line)}`);
+  }
   return `${lines.join("\n")}\n`;
 }
 

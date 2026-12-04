@@ -9,6 +9,7 @@ export interface VerifyReport {
   schemaVersion: 1;
   runId: string;
   tree: string;
+  logErrors?: Array<{ at: string; subFeature: string; reason: string }>;
   features: Array<{
     id: string;
     subFeatures: Array<{

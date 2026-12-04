@@ -1,11 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../config.ts";
-import { FEATURES_PATH, type FeatureIndex } from "../features.ts";
+import { loadFeatures } from "../features.ts";
 import { GATE_PATH } from "../gate/script.ts";
+import { unstagedFiles } from "../git.ts";
 import { matchesAny } from "../glob.ts";
+import { computeImpact } from "../impact/impact.ts";
+import { buildMap, isIgnored } from "../map/build.ts";
 import { tokenize } from "../profile/commands.ts";
 import { STAMPS_DIR } from "../verify/paths.ts";
 
@@ -106,7 +109,7 @@ export function findCommits(command: string, cwd: string): CommitCall[] {
 }
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
-  return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
 /** Plumb projects in the repository: every directory holding a `.plumb/gate.sh`, tracked or not. */
@@ -125,7 +128,7 @@ function commitIndex(call: CommitCall, top: string): { env: NodeJS.ProcessEnv; d
   const dir = mkdtempSync(path.join(tmpdir(), "plumb-index-"));
   const index = path.join(dir, "index");
   const env = { ...process.env, GIT_INDEX_FILE: index };
-  const real = path.resolve(top, git(call.cwd, ["rev-parse", "--git-path", "index"]));
+  const real = path.resolve(top, git(call.cwd, ["rev-parse", "--git-path", "index"]).trim());
   if (call.pathspecs.length > 0 && !call.include) {
     // --only (the default with pathspecs): HEAD plus just those paths.
     if (spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: call.cwd }).status === 0) git(call.cwd, ["read-tree", "HEAD"], env);
@@ -142,28 +145,38 @@ export interface HookDecision {
   reason: string;
 }
 
-function loadFeatureIndex(project: string): FeatureIndex | null {
-  const file = path.join(project, FEATURES_PATH);
-  return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as FeatureIndex) : null;
-}
-
-function checkProject(project: string, call: CommitCall, env: NodeJS.ProcessEnv): HookDecision | null {
-  const tree = git(project, ["write-tree"], env);
-  const staged = git(project, ["diff", "--cached", "--name-only", "--relative", "-z"], env).split("\0").filter((f) => f !== "");
+async function checkProject(project: string, call: CommitCall, env: NodeJS.ProcessEnv): Promise<HookDecision | null> {
+  const staged = git(project, ["diff", "--cached", "--name-only", "--no-renames", "--relative", "-z"], env).split("\0").filter((f) => f !== "");
   if (staged.length === 0) return null;
-  const where = path.relative(call.cwd, project);
-  // The deep check is cheap, so it goes first: a missing deep stamp blocks at once instead of after a long gate run
-  // that could outlast the hook's timeout (a timed-out hook doesn't block).
-  const features = loadFeatureIndex(project);
-  const deepIgnore = loadConfig(project).deepIgnore ?? [];
-  const needsDeep = staged.filter((file) => !matchesAny(file, deepIgnore));
-  const deep = (features?.features ?? []).filter((f) => f.tier === "deep" && needsDeep.some((file) => matchesAny(file, f.paths))).map((f) => f.id);
-  if (deep.length > 0 && !existsSync(path.join(project, STAMPS_DIR, `deep-${tree}`))) {
-    const staging = call.all || call.pathspecs.length > 0 ? " The commit stages files itself (-a or pathspecs), but /plumb-verify proves the index: stage the changes with git add first, then commit without -a or paths." : "";
-    return {
-      block: true,
-      reason: `Plumb: the staged changes touch deep-tier features ${deep.join(", ")}${where === "" ? "" : ` (in ${where})`}, and no live verification has passed for this exact staged content. Run /plumb-verify ${deep.join(" ")} (the plumb-verify skill), then commit again.${staging}`,
-    };
+  const tree = git(project, ["write-tree"], env).trim();
+  const config = loadConfig(project);
+  const features = loadFeatures(project);
+  const scoped = staged.filter((f) => !isIgnored(f, config) && !matchesAny(f, config.deepIgnore ?? []));
+  // Resolve proof requirements before running the gate, which could outlast the hook's timeout.
+  if (features !== null && scoped.length > 0) {
+    // The map reads the working tree. An unstaged edit (a removed import) could shrink scope below what the staged
+    // tree needs; untracked files can only widen it, so only tracked ones matter.
+    const unstaged = unstagedFiles(project, env).filter((f) => !isIgnored(f, config));
+    if (unstaged.length > 0) {
+      return { block: true, reason: `Plumb: ${unstaged.join(", ")} have unstaged changes, so the map can't see the exact content being committed. Stage or stash them, then commit again.` };
+    }
+    const { map } = await buildMap({ root: project, config, cache: "read-write" });
+    const impact = computeImpact(map, scoped, features);
+    if (config.verify?.uncovered?.commit === "block" && impact.uncoveredEntryPoints.length > 0) {
+      return {
+        block: true,
+        reason: `Plumb: the staged changes add or change entry points no feature covers: ${impact.uncoveredEntryPoints.map((e) => e.id).join(", ")}. Add each to a feature with /plumb-refine (features.json entryPoints), or set verify.uncovered.commit to "warn" in .plumb/config.json.`,
+      };
+    }
+    const deep = (impact.features ?? []).filter((f) => f.tier === "deep").map((f) => f.id);
+    if (deep.length > 0 && !existsSync(path.join(project, STAMPS_DIR, `deep-${tree}`))) {
+      const where = path.relative(call.cwd, project);
+      const staging = call.all || call.pathspecs.length > 0 ? " The commit stages files itself (-a or pathspecs), but /plumb-verify proves the index: stage the changes with git add first, then commit without -a or paths." : "";
+      return {
+        block: true,
+        reason: `Plumb: the staged changes touch deep-tier features ${deep.join(", ")}${where === "" ? "" : ` (in ${where})`}, and no live verification has passed for this exact staged content. Run /plumb-verify ${deep.join(" ")} (the plumb-verify skill), then commit again.${staging}`,
+      };
+    }
   }
   if (!existsSync(path.join(project, STAMPS_DIR, `fast-${tree}`))) {
     const gate = spawnSync("sh", [path.join(project, GATE_PATH)], { cwd: project, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -178,17 +191,17 @@ function checkProject(project: string, call: CommitCall, env: NodeJS.ProcessEnv)
 /** Records a PLUMB_SKIP bypass for every Plumb project in the repository, with the staged tree it skipped. */
 function logBypass(projects: readonly string[], command: string): void {
   for (const project of projects) {
-    const tree = git(project, ["write-tree"]);
+    const tree = git(project, ["write-tree"]).trim();
     mkdirSync(path.join(project, ".plumb/cache"), { recursive: true });
     appendFileSync(path.join(project, ".plumb/cache/bypass.log"), `${new Date().toISOString()}\t${tree}\t${command.replaceAll(/\s+/g, " ")}\n`);
   }
 }
 
 /**
- * Doc 6's Claude Code hook. Allows anything that isn't a `git commit`; for a commit in a Plumb project, runs the
- * fast gate unless this staged tree already passed, then blocks while a deep feature is touched without a deep stamp.
+ * Allows anything that isn't a `git commit`. In a Plumb project, checks the staged scope for required proof
+ * before running the fast gate, unless the same tree already passed the fast gate.
  */
-export function claudePreCommit(payload: unknown): HookDecision {
+export async function claudePreCommit(payload: unknown): Promise<HookDecision> {
   if (typeof payload !== "object" || payload === null) return { block: false, reason: "" };
   const p = payload as { tool_name?: unknown; tool_input?: { command?: unknown }; cwd?: unknown };
   if (p.tool_name !== "Bash" || typeof p.tool_input?.command !== "string") return { block: false, reason: "" };
@@ -209,7 +222,7 @@ export function claudePreCommit(payload: unknown): HookDecision {
     const index = commitIndex(call, top);
     try {
       for (const project of projects) {
-        const decision = checkProject(project, call, index.env);
+        const decision = await checkProject(project, call, index.env);
         if (decision !== null) return decision;
       }
     } finally {

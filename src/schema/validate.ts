@@ -18,6 +18,8 @@ export const SCHEMA_NAMES = [
   "knowledge/frontend",
   "knowledge/risk",
   "verify-report",
+  "verify-expect",
+  "verify-refute",
 ] as const;
 export type SchemaName = (typeof SCHEMA_NAMES)[number];
 
@@ -43,10 +45,13 @@ function readSchema(name: string): object {
 
 function toIssue(error: ErrorObject): SchemaIssue {
   const path = error.instancePath === "" ? "/" : error.instancePath;
+  // Name the offending key or the allowed values: an agent fixing its output can't see the schema.
   const extra =
     error.keyword === "additionalProperties" && "additionalProperty" in error.params
       ? ` (${String(error.params.additionalProperty)})`
-      : "";
+      : error.keyword === "enum" && "allowedValues" in error.params && Array.isArray(error.params.allowedValues)
+        ? `: ${error.params.allowedValues.map((v) => JSON.stringify(v)).join(", ")}`
+        : "";
   return { path, message: `${error.message ?? error.keyword}${extra}` };
 }
 

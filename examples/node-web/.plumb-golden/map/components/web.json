@@ -297,8 +297,8 @@
     "apps/web/lib/format.ts": "c176a82dd3e5b46f7303d8f6fe00cd1d60027560",
     "apps/web/lib/http.ts": "35601dad0b3a05e7d791b25f6292f92a5beae9fd",
     "apps/web/lib/session.ts": "f5e7361959970a9d1d6da8f41dd1804424c1fa9a",
-    "apps/web/next.config.ts": "5e2f219579f3fca81eec28e8d6b7cf984e12d901",
-    "apps/web/package.json": "e4aaab2802004562acf6890a2e2872ffda56113d",
+    "apps/web/next.config.ts": "de78c31139f193d1cacddd56dc1a4da6fce0d547",
+    "apps/web/package.json": "1fd2afb4afa65a35a4ab6d5b963c7ae945ca1dff",
     "apps/web/playwright.config.ts": "92d0ce440bcb4568034a7e28618d62350c5d4135",
     "apps/web/tsconfig.json": "b8db5d4efe07513272d44f1d0f8ccf828f205e5b",
     "apps/web/vitest.config.ts": "382e8d62522c453304ce366cf930f7787c725226"

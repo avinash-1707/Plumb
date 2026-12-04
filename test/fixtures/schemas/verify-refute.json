@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "runId": "run-1",
+  "reviewer": "evidence-refuter",
+  "verdicts": [
+    { "feature": "orders", "subFeature": "place", "verdict": "confirmed", "reason": "The independent read-back includes the new order." },
+    { "feature": "orders", "subFeature": "reject", "verdict": "confirmed", "reason": "The request names an invalid item and is rejected." }
+  ]
+}

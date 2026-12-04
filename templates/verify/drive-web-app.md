@@ -4,7 +4,8 @@ Drive each feature through the recipe in its feature file (`features/<feature-id
 Harness order: the repo's own harness first, then a generic one.
 
 - **Browser** (pages and forms): {{plumb:browser}}
-- **HTTP** (endpoints): `curl -sS -i <url>` against the run's own port. Save the request line, status, headers, and body to the feature's evidence folder.
+- **Browser artifacts**: save `<name>.aria.yml`, `<name>.png`, and `console.log` to the feature's evidence folder.
+- **HTTP** (endpoints): `curl -sS -i '<url>'` (single-quote the URL: the shell expands `?` and `&` otherwise) against the run's own port, or a Node drive script. Save the request and response as `<name>.http.json` in the Evidence format.
 - **Mutations**: after the action, read the stored value back through a second, read-only path (re-fetch the resource, reload the page) and save that too.
 
 Use the URLs `plumb verify --launch` printed, never the profile's default ports: another copy of the app may be running there.

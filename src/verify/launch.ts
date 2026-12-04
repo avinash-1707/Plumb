@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { CouldNotCompleteError, UsageError } from "../errors.ts";
 import { writeTree } from "../git.ts";
@@ -8,7 +10,8 @@ import { freePort, groupAlive, logTail, portOpen, probeNow, processStart, runToC
 import { type StartedService, type StepResult, startService, stopServices } from "../profile/services.ts";
 import type { Command, LocalConfig, Profile, ReadinessProbe } from "../profile/types.ts";
 import { redactor, runId as newRunId, verificationEnv } from "../profile/verify.ts";
-import { runDir } from "./paths.ts";
+import { loadExpect } from "./expect.ts";
+import { runDir, staysInside } from "./paths.ts";
 import { checkReportArtifacts } from "./report.ts";
 
 /** What a launch started, written to .plumb/evidence/<run-id>/run.json so doctor and cleanup act on exactly that. */
@@ -16,13 +19,21 @@ export interface RunState {
   schemaVersion: 1;
   runId: string;
   startedAt: string;
-  /** `git write-tree` at launch: the staged content this run drives, which report.json must name. */
+  /** The tree this run drives: the staged tree, or the detached commit's tree with --ref. */
   tree: string;
+  expect: { sha256: string; lockedAt: string } | null;
+  ref?: string;
+  commit?: string;
+  worktree?: string;
+  /** True only once every target became ready and launch returned ok; a run that never got there proves nothing. */
+  launched?: boolean;
   /** Extra env from `--launch --env`, needed again for stop commands. Gitignored like the rest of the evidence. */
   envOverrides: Record<string, string>;
   /** `leaderStart`: the group leader's start time, so a reused id is never signalled days later (see sameGroup). */
   targets: Array<{ name: string; pgid: number; leaderStart: string | null; port: number | null; ready: ReadinessProbe; log: string; stop: "signal" | Command }>;
   services: StartedService[];
+  /** Retained after service teardown, independently of the still-running services list. */
+  serviceLogs?: string[];
   cleanedUpAt: string | null;
   teardown: string[];
 }
@@ -95,7 +106,12 @@ function saveState(root: string, state: RunState): void {
 export function loadState(root: string, runId: string): RunState {
   const file = statePath(root, runId);
   if (!existsSync(file)) throw new CouldNotCompleteError(`no launched run "${runId}" (${path.relative(root, file)} doesn't exist)`);
-  const data: unknown = JSON.parse(readFileSync(file, "utf8"));
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    throw new CouldNotCompleteError(`cannot read ${path.relative(root, file)}: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Plumb wrote it; this only catches a file from another tool or a hand edit, not every field.
   const ok = typeof data === "object" && data !== null && "schemaVersion" in data && data.schemaVersion === 1 && "runId" in data && data.runId === runId;
   if (!ok) throw new CouldNotCompleteError(`${path.relative(root, file)} is not a Plumb run state`);
@@ -143,13 +159,81 @@ function logFiles(root: string, runId: string): (step: string) => { abs: string;
   };
 }
 
+function worktreeGit(root: string, ...args: string[]): string {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  if (result.error !== undefined) throw result.error;
+  if (result.status !== 0) throw new CouldNotCompleteError(`git ${args.join(" ")} failed: ${result.stderr.trim()}`);
+  return result.stdout.trim();
+}
+
+/**
+ * Outside the repository on purpose: inside the head checkout, Node's module resolution from the base app would climb
+ * into the head's node_modules and run the base against the head's dependencies and workspace links.
+ */
+function worktreePath(root: string, runId: string): string {
+  runDir(runId);
+  const key = createHash("sha256").update(realpathSync(root)).digest("hex").slice(0, 12);
+  return path.join(tmpdir(), "plumb-worktrees", `${key}-${runId}`);
+}
+
+function launchRoot(root: string, state: RunState): string {
+  if (state.worktree === undefined) return root;
+  if (state.worktree !== worktreePath(root, state.runId)) throw new CouldNotCompleteError(`invalid worktree path in run ${state.runId}`);
+  // A Plumb root may be a package directory within the repository checked out by Git.
+  return path.join(state.worktree, worktreeGit(root, "rev-parse", "--show-prefix"));
+}
+
+function copyIgnoredEnv(root: string, checkout: string, appRoot: string, cwds: readonly string[]): void {
+  const checkoutReal = realpathSync(checkout);
+  const mainReal = realpathSync(root);
+  for (const cwd of new Set(cwds.map((c) => path.normalize(c)))) {
+    if (!staysInside(cwd)) throw new CouldNotCompleteError(`cannot copy ignored env files outside the project: ${cwd}`);
+    const from = path.join(root, cwd);
+    const to = path.join(appRoot, cwd);
+    if (!existsSync(from) || !staysInside(path.relative(mainReal, realpathSync(from)))) continue;
+    for (const entry of readdirSync(from, { withFileTypes: true })) {
+      if (!entry.name.startsWith(".env") || !entry.isFile()) continue;
+      const file = path.join(cwd, entry.name);
+      const ignored = spawnSync("git", ["check-ignore", "-q", "--", file], { cwd: root, encoding: "utf8" });
+      if (ignored.error !== undefined) throw ignored.error;
+      if (ignored.status === 1) continue;
+      if (ignored.status !== 0) throw new CouldNotCompleteError(`cannot check whether ${file} is ignored: ${ignored.stderr.trim()}`);
+      // Check the nearest existing ancestor before creating a cwd that isn't tracked on the base.
+      let ancestor = to;
+      while (!existsSync(ancestor)) ancestor = path.dirname(ancestor);
+      if (!staysInside(path.relative(checkoutReal, realpathSync(ancestor)))) throw new CouldNotCompleteError(`worktree cwd ${cwd} resolves outside the checkout`);
+      mkdirSync(to, { recursive: true });
+      const dest = path.join(to, entry.name);
+      // A tracked file at the base is part of the comparison, not configuration to replace.
+      try {
+        copyFileSync(path.join(from, entry.name), dest, constants.COPYFILE_EXCL);
+      } catch (err) {
+        if (!(err instanceof Error && "code" in err && err.code === "EEXIST")) throw err;
+      }
+    }
+  }
+}
+
+export class InvalidExpectError extends Error {
+  readonly issues: string[];
+
+  constructor(issues: string[]) {
+    super(issues.join("; "));
+    this.issues = issues;
+  }
+}
+
 /**
  * Starts the profile's services and run targets for one verification run and returns while they keep running.
  * Every run target gets a free port through its `portEnv`, so two runs (or the user's own dev server) never share
  * one; a target without `portEnv` whose port is taken is refused, never driven. A failed launch tears down what it
  * started before returning.
  */
-export async function launch(root: string, profile: Profile, local: LocalConfig, overrides: Record<string, string>): Promise<LaunchResult> {
+export async function launch(root: string, profile: Profile, local: LocalConfig, overrides: Record<string, string>, options: { expect?: string; ref?: string } = {}): Promise<LaunchResult> {
+  const locked = options.expect === undefined ? null : loadExpect(path.resolve(root, options.expect));
+  if (locked !== null && !locked.ok) throw new InvalidExpectError(locked.issues);
+  const commit = options.ref === undefined ? undefined : worktreeGit(root, "rev-parse", "--verify", "--end-of-options", `${options.ref}^{commit}`);
+  const tree = commit === undefined ? writeTree(root) : worktreeGit(root, "rev-parse", `${commit}^{tree}`);
   ensureGitignore(root);
   const id = `run-${newRunId()}`;
   const evidenceDir = runDir(id);
@@ -161,42 +245,87 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
   const ports = new Map<string, number | null>();
   for (const target of profile.run) ports.set(target.name, target.portEnv === null ? target.port : await freePort());
   const envOverrides = Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k, expandPlaceholders(v, ports, id)]));
-  const tree = writeTree(root);
-  const state: RunState = { schemaVersion: 1, runId: id, startedAt: new Date().toISOString(), tree, envOverrides, targets: [], services: [], cleanedUpAt: null, teardown: [] };
+  const startedAt = new Date().toISOString();
+  if (locked !== null) writeFileSync(path.join(root, evidenceDir, "expect.json"), locked.bytes);
+  const state: RunState = {
+    schemaVersion: 1, runId: id, startedAt, tree, envOverrides, targets: [], services: [], serviceLogs: [], cleanedUpAt: null, teardown: [], launched: false,
+    expect: locked === null ? null : { sha256: locked.sha256, lockedAt: startedAt },
+    ...(commit === undefined ? {} : { ref: options.ref ?? commit, commit, worktree: worktreePath(root, id) }),
+  };
   // Ports first, so envFor sees them; the state is saved before anything starts and after every change, so a launch
   // killed midway still leaves cleanup a record of what to stop.
   const planned = { envOverrides, targets: profile.run.map((t) => ({ name: t.name, pgid: 0, leaderStart: null, port: ports.get(t.name) ?? null, ready: t.ready, log: "", stop: t.stop })) };
   const env = envFor(profile, local, planned);
   saveState(root, state);
 
+  const stops: Array<Promise<void>> = [];
+  const interruptIssues: string[] = [];
   const fail = async (): Promise<LaunchResult> => {
+    await Promise.all(stops);
     const teardown = await teardownRun(root, profile, local, state);
-    return { ok: false, runId: id, evidenceDir, tree, steps, targets: [], teardown };
+    return { ok: false, runId: id, evidenceDir, tree, steps, targets: [], teardown: [...interruptIssues, ...teardown] };
   };
-  // Ctrl-C: stop a service start still in flight (its process is detached, so the terminal's SIGINT misses it), then
-  // tear down; `abort` keeps the loop from starting anything once teardown has begun.
-  const abort = { requested: false };
-  // A function, so the check is re-read after every await (a signal can arrive at any of them).
-  const aborted = (): boolean => abort.requested;
+  const interrupt = new AbortController();
+  const aborted = (): boolean => interrupt.signal.aborted;
   const inflight: StartedProcess[] = [];
-  const onSignal = (signal: NodeJS.Signals): void => {
-    abort.requested = true;
-    void Promise.all(inflight.map((p) => p.stop()))
-      .then(() => teardownRun(root, profile, local, state))
-      .finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
+  let signalExit: number | undefined;
+  const stopPending = (proc: StartedProcess): void => {
+    if (proc.exit !== null) return;
+    stops.push(proc.stop().catch((err: unknown) => {
+      interruptIssues.push(`could not interrupt ${proc.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }));
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  const onStart = (proc: StartedProcess): void => {
+    inflight.push(proc);
+    if (aborted()) stopPending(proc);
+  };
+  // Wake a detached step on Ctrl-C but leave teardown to the launch flow, so it cannot remove the checkout while a
+  // target or service is still being registered. Registered with `on`, not `once`, until launch returns: a second
+  // Ctrl-C during teardown must be absorbed, not kill the process with services half stopped.
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (aborted()) return;
+    signalExit = signal === "SIGINT" ? 130 : 143;
+    interrupt.abort();
+    for (const proc of inflight) stopPending(proc);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
+    const appRoot = launchRoot(root, state);
+    if (state.worktree !== undefined) {
+      const checkout = state.worktree;
+      mkdirSync(path.dirname(checkout), { recursive: true });
+      worktreeGit(root, "worktree", "add", "--detach", checkout, state.commit ?? "");
+      copyIgnoredEnv(root, checkout, appRoot, [
+        ".", ...profile.run.map((t) => t.start.cwd),
+        ...[profile.install, profile.build, ...profile.services.map((s) => s.start)].flatMap((c) => c === null ? [] : [c.cwd]),
+      ]);
+      for (const [step, command] of [["install", profile.install], ["build", profile.build]] as const) {
+        if (aborted()) return await fail();
+        if (command === null) continue;
+        const log = logFor(step);
+        const outcome = await runToCompletion(step, command.cmd, path.resolve(appRoot, command.cwd), env, command.timeoutSec, log.abs, { sweep: true, onStart });
+        steps.push({
+          step, command: redact(command.cmd), cwd: command.cwd, log: log.rel, durationMs: outcome.durationMs,
+          ...(outcome.ok ? { status: "passed" } : { status: "failed", detail: redact(outcome.reason ?? "failed"), tail: outcome.tail.map(redact) }),
+        });
+        if (!outcome.ok) return await fail();
+      }
+    }
     for (const service of profile.services) {
       if (aborted()) return await fail();
-      const result = await startService(root, service, local, env, logFor(`service-${service.name}`), redact, {
-        onStart: (proc) => inflight.push(proc),
+      const result = await startService(appRoot, service, local, env, logFor(`service-${service.name}`), redact, {
+        onStart,
         onRegister: (s) => {
           state.services.push(s);
           saveState(root, state);
         },
+        signal: interrupt.signal,
       });
+      if (result.log !== undefined) {
+        state.serviceLogs?.push(result.log);
+        saveState(root, state);
+      }
       steps.push(result);
       if (result.status === "failed") return await fail();
     }
@@ -215,13 +344,14 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
         steps.push({ ...shown, status: "failed", detail: "something already answers its readiness probe before Plumb started it; Plumb never drives an instance it didn't start" });
         return await fail();
       }
+      if (aborted()) return await fail();
       const log = logFor(step);
       const startedAt = Date.now();
-      const pgid = await spawnDetached(target.start.cmd, path.resolve(root, target.start.cwd), envFor(profile, local, planned, target.name), log.abs);
+      const pgid = await spawnDetached(target.start.cmd, path.resolve(appRoot, target.start.cwd), envFor(profile, local, planned, target.name), log.abs);
       state.targets.push({ name: target.name, pgid, leaderStart: processStart(pgid), port, ready: probe, log: log.rel, stop: target.stop });
       saveState(root, state);
       if (aborted()) return await fail();
-      const ready = await waitReadyDetached(probe, pgid, log.abs, target.start.timeoutSec);
+      const ready = await waitReadyDetached(probe, pgid, log.abs, target.start.timeoutSec, interrupt.signal);
       const durationMs = Date.now() - startedAt;
       if (!ready.ok) {
         steps.push({ ...shown, status: "failed", detail: redact(ready.reason ?? "never became ready"), log: log.rel, tail: logTail(log.abs).map(redact), durationMs });
@@ -229,16 +359,23 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
       }
       steps.push({ ...shown, status: "passed", log: log.rel, durationMs });
     }
+    if (aborted()) return await fail();
     const targets = state.targets.map((t) => ({ name: t.name, port: t.port, url: t.ready.kind === "http" ? new URL(t.ready.url).origin : null }));
     writeFileSync(path.join(root, evidenceDir, "urls.env"), urlsEnv(targets));
+    state.launched = true;
+    saveState(root, state);
     return { ok: true, runId: id, evidenceDir, tree, steps, targets, teardown: [] };
   } catch (err) {
     // Anything unexpected (a missing cwd, an invalid log pattern) still tears down what already started.
-    const teardown = await teardownRun(root, profile, local, state);
+    const { teardown } = await fail();
     throw new CouldNotCompleteError(`launch ${id} failed: ${err instanceof Error ? err.message : String(err)}; tore down what it started (${teardown.join("; ") || "nothing yet"})`);
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
+    if (signalExit !== undefined) {
+      for (const issue of interruptIssues) process.stderr.write(`${issue}\n`);
+      process.exit(signalExit);
+    }
   }
 }
 
@@ -247,6 +384,7 @@ export async function launch(root: string, profile: Profile, local: LocalConfig,
  * The run counts as cleaned up only when everything stopped; otherwise a later `--cleanup` retries what failed.
  */
 async function teardownRun(root: string, profile: Profile, local: LocalConfig, state: RunState): Promise<string[]> {
+  const appRoot = launchRoot(root, state);
   const env = envFor(profile, local, state);
   const logFor = logFiles(root, state.runId);
   const redact = redactor(local);
@@ -255,7 +393,7 @@ async function teardownRun(root: string, profile: Profile, local: LocalConfig, s
   for (const target of [...state.targets].reverse()) {
     if (target.stop !== "signal" && groupAlive(target.pgid) && sameGroup(target.pgid, target.leaderStart)) {
       const log = logFor(`stop-${target.name}`);
-      const outcome = await runToCompletion(`stop-${target.name}`, target.stop.cmd, path.resolve(root, target.stop.cwd), envFor(profile, local, state, target.name), target.stop.timeoutSec, log.abs, { sweep: true });
+      const outcome = await runToCompletion(`stop-${target.name}`, target.stop.cmd, path.resolve(appRoot, target.stop.cwd), envFor(profile, local, state, target.name), target.stop.timeoutSec, log.abs, { sweep: true });
       if (!outcome.ok) lines.push(`stop command for ${target.name} failed: ${redact(outcome.reason ?? "failed")} (see ${log.rel}); signalling its process group`);
     }
     if (await stopGroup(target.pgid, target.leaderStart)) lines.push(`stopped ${target.name} (process group ${String(target.pgid)})`);
@@ -266,7 +404,7 @@ async function teardownRun(root: string, profile: Profile, local: LocalConfig, s
   }
   const stillRunning: StartedService[] = [];
   for (const service of [...state.services].reverse()) {
-    const [line = ""] = await stopServices(root, [service], env, logFor, redact);
+    const [line = ""] = await stopServices(appRoot, [service], env, logFor, redact);
     lines.push(line);
     if (line.startsWith("could not stop")) {
       failed = true;
@@ -275,6 +413,17 @@ async function teardownRun(root: string, profile: Profile, local: LocalConfig, s
   }
   // Services that stopped aren't stopped again on a retry.
   state.services = stillRunning;
+  if (!failed && state.worktree !== undefined) {
+    try {
+      const checkout = state.worktree;
+      if (existsSync(checkout)) worktreeGit(root, "worktree", "remove", "--force", checkout);
+      worktreeGit(root, "worktree", "prune");
+      lines.push(`removed worktree ${state.worktree}`);
+    } catch (err) {
+      failed = true;
+      lines.push(`could not remove worktree ${state.worktree}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   state.cleanedUpAt = failed ? null : new Date().toISOString();
   state.teardown = [...state.teardown, ...lines];
   saveState(root, state);
@@ -301,7 +450,7 @@ export async function cleanup(root: string, profile: Profile, local: LocalConfig
   const teardown = state.cleanedUpAt === null ? await teardownRun(root, profile, local, state) : [`already cleaned up at ${state.cleanedUpAt}`];
   const survivors = state.targets.filter((t) => groupAlive(t.pgid) && sameGroup(t.pgid, t.leaderStart)).map((t) => `${t.name} (process group ${String(t.pgid)})`);
   const evidence = checkReportArtifacts(root, runId);
-  const ok = survivors.length === 0 && evidence.missing.length === 0 && !teardown.some((l) => l.startsWith("could not stop"));
+  const ok = state.cleanedUpAt !== null && survivors.length === 0 && evidence.missing.length === 0;
   return { ok, runId, teardown, survivors, evidence };
 }
 

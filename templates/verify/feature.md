@@ -16,7 +16,7 @@
 
 Preconditions: {{fill: the state this feature needs beyond the baseline (signed in as which seeded user, which records exist).}}
 
-{{fill: Labeled bullets, one per sub-feature: the user action, the exact command or script step that performs it with real selectors or URLs, and the observable result that proves it worked, including the read-back for any write.}}
+{{fill: Labeled bullets, one per sub-feature: give the user action and the exact command or script step with real selectors or URLs, including a separate read-back for any write. End each bullet with its own indented Expect: line naming the artifact and assertion, e.g. `Expect: orders/read-back.http.json has response.body.title equal to the submitted title.` Include a negative control on the same user path and its own Expect: line for the rejection.}}
 
 ## Gotchas
 

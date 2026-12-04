@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "intent": "Shoppers can place orders only with valid items.",
+  "intentSource": "task",
+  "features": [
+    {
+      "id": "orders",
+      "subFeatures": [
+        { "id": "place", "introduced": true, "checks": [
+          { "kind": "json", "artifact": "orders/place.http.json", "path": "response.status", "equals": 201 }
+        ] },
+        { "id": "reject", "control": true, "checks": [
+          { "kind": "text", "artifact": "orders/reject.txt", "contains": "invalid item" }
+        ] }
+      ]
+    }
+  ]
+}

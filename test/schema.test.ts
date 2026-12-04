@@ -36,6 +36,12 @@ describe("schemas", () => {
     expect(validate(name, fixture(name))).toEqual({ ok: true });
   });
 
+  it("names the allowed values when an enum doesn't match", () => {
+    const doc = { ...(fixture("verify-expect") as Record<string, Json>), intentSource: "commit" };
+    const result = validate("verify-expect", doc);
+    expect(result.ok ? [] : result.issues).toContainEqual({ path: "/intentSource", message: 'must be equal to one of the allowed values: "commit-message", "task", "pr", "issue", "recipe"' });
+  });
+
   it("rejects an edge without evidence", () => {
     expect(issuesWith("map/component", ["edges", 0, "evidence"], [])).toContain("/edges/0/evidence");
   });
@@ -75,6 +81,15 @@ describe("schemas", () => {
 
   it("rejects a feature tier outside fast-only and deep", () => {
     expect(issuesWith("features", ["features", 0, "tier"], "slow")).toContain("/features/0/tier");
+  });
+
+  it.each([
+    { kind: "json", artifact: "orders/data.json", path: "value" },
+    { kind: "json", artifact: "orders/data.json", path: "", equals: 4, exists: true },
+    { kind: "text", artifact: "orders/data.txt", contains: "ok", notContains: "oops" },
+    { kind: "text", artifact: "orders/data.txt", contains: 4 },
+  ])("requires exactly one correctly typed assertion in %j", (check) => {
+    expect(issuesWith("verify-expect", ["features", 0, "subFeatures", 0, "checks"], [check])).toContain("/features/0/subFeatures/0/checks/0");
   });
 
   it("names the unexpected key in a config", () => {

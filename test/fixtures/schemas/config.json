@@ -4,5 +4,6 @@
   "components": [{ "id": "server", "include": ["src/server/**"] }],
   "ignore": ["**/generated/**"],
   "gate": { "smoke": false, "budgetSec": 30 },
+  "verify": { "refute": true, "uncovered": { "commit": "warn", "pr": "block" }, "logErrors": { "patterns": ["FATAL"], "ignore": ["DeprecationWarning"] } },
   "review": { "concerns": ["architecture", "resilience"], "blockAt": "high", "maxAgents": 4 }
 }

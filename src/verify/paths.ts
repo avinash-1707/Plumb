@@ -1,3 +1,4 @@
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { UsageError } from "../errors.ts";
 
@@ -29,4 +30,14 @@ export function runDir(runId: string): string {
 export function staysInside(rel: string): boolean {
   const normalized = path.posix.normalize(rel);
   return !path.posix.isAbsolute(normalized) && normalized !== ".." && !normalized.startsWith("../");
+}
+
+/** Evidence is untrusted: a symlink must not let an expectation or log read outside its allowed directory. */
+export function readEvidenceFile(dir: string, rel: string, scope = "."): string {
+  if (!staysInside(rel)) throw new Error("path is outside the evidence directory");
+  const base = realpathSync(dir);
+  const file = realpathSync(path.join(dir, rel));
+  if (!staysInside(path.relative(path.join(base, scope), file))) throw new Error("path is outside its evidence directory");
+  if (!statSync(file).isFile()) throw new Error("not a file");
+  return readFileSync(file, "utf8");
 }

@@ -4,9 +4,9 @@ import path from "node:path";
 
 export class GitError extends Error {}
 
-function git(root: string, args: string[], input?: string): string {
+function git(root: string, args: string[], input?: string, env: NodeJS.ProcessEnv = process.env): string {
   try {
-    return execFileSync("git", args, { cwd: root, encoding: "utf8", input, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+    return execFileSync("git", args, { cwd: root, env, encoding: "utf8", input, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
   } catch (err) {
     const stderr = typeof err === "object" && err !== null && "stderr" in err ? String(err.stderr).trim() : "";
     throw new GitError(`git ${args[0] ?? ""} failed in ${root}${stderr === "" ? "" : `: ${stderr}`}`);
@@ -61,6 +61,14 @@ export function blobShas(root: string, files: readonly string[]): Map<string, st
     .split("\n");
   if (shas.length !== files.length) throw new GitError(`git hash-object returned ${String(shas.length)} hashes for ${String(files.length)} files`);
   return new Map(files.map((file, i) => [file, shas[i] ?? ""]));
+}
+
+/**
+ * Tracked files under root whose working-tree content differs from the index (`GIT_INDEX_FILE` in env picks which),
+ * relative to root. The map reads the working tree, so these are where it can disagree with the tree being committed.
+ */
+export function unstagedFiles(root: string, env?: NodeJS.ProcessEnv): string[] {
+  return git(root, ["diff", "--name-only", "--no-renames", "--relative", "-z"], undefined, env).split("\0").filter((f) => f !== "");
 }
 
 /** Hash of the staged tree (`git write-tree`): the key for gate and verification stamps. */
