@@ -9,8 +9,7 @@ const DEFAULT_PATTERNS = [
   /\buncaughtException\b/,
   /^\s*(?:Uncaught\s+)?[A-Z]\w*Error\b[:\s]/,
   /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+\s+5\d\d\b/,
-  // Next.js error lines, but not its startup list of disabled experiments ("  ⨯ agentUpgrade": one bare identifier).
-  /^\s*⨯\s+(?![A-Za-z][\w-]*\s*$)/,
+  /^\s*⨯\s/,
 ];
 
 function patterns(sources: string[], setting: string): RegExp[] {
@@ -44,8 +43,14 @@ export function scanLogErrors(root: string, runId: string, config: Config): Arra
     if (text === "") continue;
     const lines = text.split(/\r?\n/);
     if (lines.at(-1) === "") lines.pop();
+    let inExperiments = false;
     for (const [i, line] of lines.entries()) {
-      if (match.some((re) => re.test(line)) && !ignore.some((re) => re.test(line))) errors.push({ at: `${rel}:${String(i + 1)}`, text: line });
+      // Next.js uses its error glyph for disabled flags in this startup list.
+      const experiment: boolean = inExperiments && /^ {2}[✓⨯·?] [A-Za-z][\w-]*(?:[: ].*)?$/.test(line);
+      inExperiments = experiment || line === "- Experiments (use with caution):";
+      const disabledFlag = experiment && /^ {2}⨯ [A-Za-z][\w-]*$/.test(line);
+      const candidates = disabledFlag ? added : match;
+      if (candidates.some((re) => re.test(line)) && !ignore.some((re) => re.test(line))) errors.push({ at: `${rel}:${String(i + 1)}`, text: line });
     }
   }
   return errors;

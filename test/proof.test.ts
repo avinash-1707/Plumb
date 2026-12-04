@@ -162,8 +162,10 @@ describe("locked proof", () => {
 
   it("doesn't count Next.js's list of disabled experiments as an error", () => {
     const e = evidence();
-    e.put(runId, "logs/run-api.log", "- Experiments (use with caution):\n  ⨯ agentUpgrade\n ⨯ Error: boom");
-    expect(scanLogErrors(e.root, runId, { schemaVersion: 1 }).map((m) => m.at)).toEqual(["logs/run-api.log:3"]);
+    e.put(runId, "logs/run-api.log", "⨯ ECONNRESET\n- Experiments (use with caution):\n  ✓ exampleFlag\n  ⨯ agentUpgrade\n\n  ⨯ ECONNRESET\n ⨯ Error: boom");
+    expect(scanLogErrors(e.root, runId, { schemaVersion: 1 }).map((m) => m.at)).toEqual([
+      "logs/run-api.log:1", "logs/run-api.log:6", "logs/run-api.log:7",
+    ]);
   });
 });
 
